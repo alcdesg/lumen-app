@@ -179,4 +179,83 @@ class FinancialEngine {
     d.setDate(d.getDate() + days);
     return this.formatDate(d);
   }
+
+  /**
+   * Calculates cash flow grouped by fortnights (1st-15th and 16th-end of month) for a given year.
+   * 
+   * @param {Array} accounts Active accounts
+   * @param {Array} transactions Active transactions
+   * @param {number} year The year to calculate (e.g. 2026)
+   * @returns {Array} List of 24 fortnight summary objects for the year
+   */
+  static calculateFortnightlyBalances(accounts, transactions, year) {
+    const monthNames = [
+      "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+      "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
+    ];
+
+    const endCalcDate = `${year}-12-31`;
+    const dailyBalances = this.calculateDailyBalances(accounts, transactions, "2026-01-01", endCalcDate);
+
+    const fortnights = [];
+
+    for (let m = 0; m < 12; m++) {
+      const monthStr = String(m + 1).padStart(2, '0');
+      const lastDay = new Date(year, m + 1, 0).getDate();
+      const lastDayStr = String(lastDay).padStart(2, '0');
+
+      const q1Start = `${year}-${monthStr}-01`;
+      const q1End = `${year}-${monthStr}-15`;
+
+      const q2Start = `${year}-${monthStr}-16`;
+      const q2End = `${year}-${monthStr}-${lastDayStr}`;
+
+      [
+        { qNum: 1, startDate: q1Start, endDate: q1End, label: `1ª Quinzena (01/15)` },
+        { qNum: 2, startDate: q2Start, endDate: q2End, label: `2ª Quinzena (16/${lastDayStr})` }
+      ].forEach(q => {
+        const qTxs = transactions.filter(t => t.date >= q.startDate && t.date <= q.endDate);
+        
+        let income = 0;
+        let expense = 0;
+        qTxs.forEach(t => {
+          if (t.amount > 0) income += t.amount;
+          else expense += Math.abs(t.amount);
+        });
+
+        const net = income - expense;
+        const endBalance = dailyBalances[q.endDate]?.balance || 0;
+
+        const topIncomes = qTxs
+          .filter(t => t.amount > 0)
+          .sort((a, b) => b.amount - a.amount)
+          .slice(0, 3);
+
+        const topExpenses = qTxs
+          .filter(t => t.amount < 0)
+          .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
+          .slice(0, 3);
+
+        fortnights.push({
+          year,
+          monthIndex: m,
+          monthName: monthNames[m],
+          qNum: q.qNum,
+          periodKey: `${year}-${monthStr}-Q${q.qNum}`,
+          label: q.label,
+          startDate: q.startDate,
+          endDate: q.endDate,
+          income,
+          expense,
+          net,
+          endBalance,
+          transactions: qTxs,
+          topIncomes,
+          topExpenses
+        });
+      });
+    }
+
+    return fortnights;
+  }
 }

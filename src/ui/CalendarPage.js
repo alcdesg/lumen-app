@@ -1,11 +1,28 @@
 class CalendarPage {
+  static renderModeToggleHtml(currentMode) {
+    const modes = [
+      { key: 'days', label: 'Dias' },
+      { key: 'fortnights', label: 'Quinzenas' },
+      { key: 'months', label: 'Meses' },
+      { key: 'years', label: 'Anos' }
+    ];
+
+    let html = `<div class="calendar-mode-toggle">`;
+    modes.forEach(m => {
+      const activeClass = currentMode === m.key ? 'active' : '';
+      html += `<button class="mode-btn ${activeClass}" data-mode="${m.key}">${m.label}</button>`;
+    });
+    html += `</div>`;
+    return html;
+  }
+
   static render(app, state) {
     if (!state.calendarState) {
       const now = new Date();
       state.calendarState = {
         year: now.getFullYear(),
         month: now.getMonth(),
-        viewMode: 'days' // 'days' | 'months' | 'years'
+        viewMode: 'days' // 'days' | 'fortnights' | 'months' | 'years'
       };
     }
     if (!state.calendarState.viewMode) {
@@ -18,6 +35,8 @@ class CalendarPage {
       return this.renderYearsView(app, state);
     } else if (viewMode === 'months') {
       return this.renderMonthsView(app, state);
+    } else if (viewMode === 'fortnights') {
+      return this.renderFortnightsView(app, state);
     } else {
       return this.renderDaysView(app, state);
     }
@@ -130,7 +149,10 @@ class CalendarPage {
     return `
       <div class="calendar-view-card animate-fade-in">
         <div class="calendar-header">
-          <h2>Calendário Financeiro</h2>
+          <div style="display:flex; align-items:center; gap: 16px; flex-wrap: wrap;">
+            <h2>Calendário Financeiro</h2>
+            ${this.renderModeToggleHtml('days')}
+          </div>
           <div class="calendar-nav">
             <button class="btn btn-secondary" id="cal-prev-btn" style="padding: 6px 12px;">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
@@ -223,7 +245,10 @@ class CalendarPage {
     return `
       <div class="calendar-view-card animate-fade-in">
         <div class="calendar-header">
-          <h2>Calendário: Meses de ${year}</h2>
+          <div style="display:flex; align-items:center; gap: 16px; flex-wrap: wrap;">
+            <h2>Calendário: Meses de ${year}</h2>
+            ${this.renderModeToggleHtml('months')}
+          </div>
           <div class="calendar-nav">
             <button class="btn btn-secondary" id="cal-prev-btn" style="padding: 6px 12px;">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
@@ -319,7 +344,10 @@ class CalendarPage {
     return `
       <div class="calendar-view-card animate-fade-in">
         <div class="calendar-header">
-          <h2>Calendário: Anos (${startYear} - ${endYear})</h2>
+          <div style="display:flex; align-items:center; gap: 16px; flex-wrap: wrap;">
+            <h2>Calendário: Anos (${startYear} - ${endYear})</h2>
+            ${this.renderModeToggleHtml('years')}
+          </div>
           <div class="calendar-nav">
             <button class="btn btn-secondary" id="cal-prev-btn" style="padding: 6px 12px;">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
@@ -334,6 +362,205 @@ class CalendarPage {
 
         <div class="calendar-years-grid">
           ${gridHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  // Visualização de Quinzenas (Linha do Tempo de Fluxo de Caixa)
+  static renderFortnightsView(app, state) {
+    const { year } = state.calendarState;
+    const activeTxs = app.getActiveTransactions();
+    const fortnights = FinancialEngine.calculateFortnightlyBalances(app.accounts, activeTxs, year);
+
+    let yearIncome = 0;
+    let yearExpense = 0;
+    let maxExpenseFortnight = null;
+    let maxExpenseVal = 0;
+
+    fortnights.forEach(f => {
+      yearIncome += f.income;
+      yearExpense += f.expense;
+      if (f.expense > maxExpenseVal) {
+        maxExpenseVal = f.expense;
+        maxExpenseFortnight = f;
+      }
+    });
+
+    const yearNet = yearIncome - yearExpense;
+    const yearEndBalance = fortnights[fortnights.length - 1]?.endBalance || 0;
+
+    const fmtYearInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(yearIncome);
+    const fmtYearExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(yearExpense);
+    const fmtYearNet = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(Math.abs(yearNet));
+    const fmtYearEndBal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(yearEndBalance);
+
+    const yearNetSign = yearNet >= 0 ? '+' : '-';
+    const yearNetClass = yearNet >= 0 ? 'margin-positive' : 'margin-negative';
+    const yearEndBalClass = yearEndBalance >= 0 ? 'margin-positive' : 'margin-negative';
+
+    const maxExpLabel = maxExpenseFortnight 
+      ? `${maxExpenseFortnight.monthName.substring(0,3)}/Q${maxExpenseFortnight.qNum} (${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(maxExpenseVal)})` 
+      : 'N/A';
+
+    // Timeline HTML grouped by Month
+    let timelineHtml = '';
+
+    // Group 24 fortnights into 12 months
+    for (let m = 0; m < 12; m++) {
+      const monthFortnights = fortnights.filter(f => f.monthIndex === m);
+      const monthName = monthFortnights[0]?.monthName || '';
+
+      let monthCardsHtml = '';
+
+      monthFortnights.forEach(f => {
+        const fmtInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(f.income);
+        const fmtExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(f.expense);
+        const fmtNet = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(Math.abs(f.net));
+        const fmtEndBal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(f.endBalance);
+
+        const netSign = f.net >= 0 ? '+' : '-';
+        const netClass = f.net >= 0 ? 'margin-positive' : 'margin-negative';
+        const endBalClass = f.endBalance >= 0 ? 'margin-positive' : 'margin-negative';
+        const intensityClass = FinancialEngine.getIntensity(f.endBalance);
+
+        // Visual Proportion Bar
+        const maxVal = Math.max(f.income, f.expense, 1);
+        const incWidth = Math.min(100, Math.round((f.income / maxVal) * 100));
+        const expWidth = Math.min(100, Math.round((f.expense / maxVal) * 100));
+
+        // Top Resources Badges HTML
+        let topResourcesHtml = '';
+        if (f.topExpenses.length > 0 || f.topIncomes.length > 0) {
+          topResourcesHtml = `<div class="fortnight-resources-list">`;
+          
+          if (f.topIncomes.length > 0) {
+            f.topIncomes.slice(0, 2).forEach(t => {
+              const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(t.amount);
+              topResourcesHtml += `
+                <div class="fortnight-resource-item flow-in" title="${t.description}: +${val}">
+                  <span class="resource-name">${t.description}</span>
+                  <span class="resource-val">+${val}</span>
+                </div>
+              `;
+            });
+          }
+
+          if (f.topExpenses.length > 0) {
+            f.topExpenses.slice(0, 2).forEach(t => {
+              const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(Math.abs(t.amount));
+              topResourcesHtml += `
+                <div class="fortnight-resource-item flow-out" title="${t.description}: -${val}">
+                  <span class="resource-name">${t.description}</span>
+                  <span class="resource-val">-${val}</span>
+                </div>
+              `;
+            });
+          }
+
+          topResourcesHtml += `</div>`;
+        } else {
+          topResourcesHtml = `<div class="fortnight-resources-empty">Sem movimentações</div>`;
+        }
+
+        monthCardsHtml += `
+          <div class="calendar-fortnight-card intensity-${intensityClass}" 
+               data-start="${f.startDate}" 
+               data-end="${f.endDate}" 
+               data-label="${monthName} - ${f.label}">
+            <div class="fortnight-card-header">
+              <span class="fortnight-badge">Q${f.qNum}</span>
+              <span class="fortnight-dates">${f.label}</span>
+            </div>
+
+            <div class="fortnight-metrics">
+              <div class="fortnight-metric-row">
+                <span class="metric-label">Receitas:</span>
+                <span class="metric-value flow-in">+${fmtInc}</span>
+              </div>
+              <div class="fortnight-metric-row">
+                <span class="metric-label">Despesas:</span>
+                <span class="metric-value flow-out">-${fmtExp}</span>
+              </div>
+              <div class="fortnight-metric-row fortnight-net-row">
+                <span class="metric-label">Resultado:</span>
+                <span class="metric-value ${netClass}">${netSign}${fmtNet}</span>
+              </div>
+            </div>
+
+            <div class="fortnight-progress-bars">
+              <div class="progress-bar-track" title="Entradas: ${fmtInc}">
+                <div class="progress-bar-fill fill-in" style="width: ${incWidth}%;"></div>
+              </div>
+              <div class="progress-bar-track" title="Saídas: ${fmtExp}">
+                <div class="progress-bar-fill fill-out" style="width: ${expWidth}%;"></div>
+              </div>
+            </div>
+
+            ${topResourcesHtml}
+
+            <div class="fortnight-end-balance">
+              <span class="end-balance-label">Caixa Projetado:</span>
+              <span class="end-balance-val ${endBalClass}">${fmtEndBal}</span>
+            </div>
+          </div>
+        `;
+      });
+
+      timelineHtml += `
+        <div class="calendar-fortnight-month-group">
+          <div class="month-group-title">${monthName} ${year}</div>
+          <div class="fortnight-cards-container">
+            ${monthCardsHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="calendar-view-card animate-fade-in">
+        <div class="calendar-header">
+          <div style="display:flex; align-items:center; gap: 16px; flex-wrap: wrap;">
+            <h2>Linha do Tempo: Quinzenas</h2>
+            ${this.renderModeToggleHtml('fortnights')}
+          </div>
+          <div class="calendar-nav">
+            <button class="btn btn-secondary" id="cal-prev-btn" style="padding: 6px 12px;">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
+            </button>
+            <span class="calendar-month-title" id="cal-header-title" style="cursor: pointer; user-select: none;" title="Subir para visualização de anos">${year}</span>
+            <button class="btn btn-secondary" id="cal-next-btn" style="padding: 6px 12px;">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
+            </button>
+          </div>
+          <div class="kpi-subtext" style="text-align:right;">Clique em qualquer quinzena para opções, lançamentos e detalhes.</div>
+        </div>
+
+        <div class="fortnight-summary-kpis">
+          <div class="fortnight-kpi-card">
+            <span class="kpi-title">Total Receitas (${year})</span>
+            <span class="kpi-num flow-in">+${fmtYearInc}</span>
+          </div>
+          <div class="fortnight-kpi-card">
+            <span class="kpi-title">Total Despesas (${year})</span>
+            <span class="kpi-num flow-out">-${fmtYearExp}</span>
+          </div>
+          <div class="fortnight-kpi-card">
+            <span class="kpi-title">Resultado Acumulado</span>
+            <span class="kpi-num ${yearNetClass}">${yearNetSign}${fmtYearNet}</span>
+          </div>
+          <div class="fortnight-kpi-card">
+            <span class="kpi-title">Maior Quinzena de Saída</span>
+            <span class="kpi-num flow-out" style="font-size:13px;">${maxExpLabel}</span>
+          </div>
+          <div class="fortnight-kpi-card">
+            <span class="kpi-title">Caixa Fim de ${year}</span>
+            <span class="kpi-num ${yearEndBalClass}">${fmtYearEndBal}</span>
+          </div>
+        </div>
+
+        <div class="fortnights-timeline-grid">
+          ${timelineHtml}
         </div>
       </div>
     `;
@@ -470,6 +697,17 @@ class CalendarPage {
     const nextBtn = document.getElementById("cal-next-btn");
     const headerTitle = document.getElementById("cal-header-title");
 
+    // Mode Toggle Buttons (Dias | Quinzenas | Meses | Anos)
+    const modeBtns = document.querySelectorAll(".calendar-mode-toggle .mode-btn");
+    modeBtns.forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const mode = btn.getAttribute("data-mode");
+        state.calendarState.viewMode = mode;
+        appInstance.renderActivePage();
+      });
+    });
+
     const monthNames = [
       "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
       "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
@@ -480,7 +718,7 @@ class CalendarPage {
         const { viewMode } = state.calendarState;
         if (viewMode === 'years') {
           state.calendarState.year -= 12;
-        } else if (viewMode === 'months') {
+        } else if (viewMode === 'months' || viewMode === 'fortnights') {
           state.calendarState.year -= 1;
         } else {
           let { month, year } = state.calendarState;
@@ -500,7 +738,7 @@ class CalendarPage {
         const { viewMode } = state.calendarState;
         if (viewMode === 'years') {
           state.calendarState.year += 12;
-        } else if (viewMode === 'months') {
+        } else if (viewMode === 'months' || viewMode === 'fortnights') {
           state.calendarState.year += 1;
         } else {
           let { month, year } = state.calendarState;
@@ -521,6 +759,8 @@ class CalendarPage {
       headerTitle.addEventListener("click", () => {
         const { viewMode } = state.calendarState;
         if (viewMode === 'days') {
+          state.calendarState.viewMode = 'fortnights';
+        } else if (viewMode === 'fortnights') {
           state.calendarState.viewMode = 'months';
         } else if (viewMode === 'months') {
           state.calendarState.viewMode = 'years';
@@ -544,7 +784,6 @@ class CalendarPage {
             appInstance,
             firstDayStr,
             () => {
-              // Filtrar transações por ano
               state.txFilters = {
                 search: '',
                 type: 'all',
@@ -558,7 +797,6 @@ class CalendarPage {
               window.location.hash = '#transactions';
             },
             () => {
-              // Drill Down para visão de meses
               state.calendarState.year = y;
               state.calendarState.viewMode = 'months';
               appInstance.renderActivePage();
@@ -582,7 +820,6 @@ class CalendarPage {
             appInstance,
             firstDayStr,
             () => {
-              // Filtrar transações por mês
               state.txFilters = {
                 search: '',
                 type: 'all',
@@ -596,17 +833,70 @@ class CalendarPage {
               window.location.hash = '#transactions';
             },
             () => {
-              // Drill Down para visão de dias
+              state.calendarState.month = m;
+              state.calendarState.viewMode = 'fortnights';
+              appInstance.renderActivePage();
+            },
+            "Ver Quinzenas do Mês"
+          );
+        });
+      });
+    } else if (viewMode === 'fortnights') {
+      const activeTxs = app.getActiveTransactions();
+      const fCards = document.querySelectorAll(".calendar-fortnight-card");
+      fCards.forEach(card => {
+        card.addEventListener("click", () => {
+          const startDateStr = card.getAttribute("data-start");
+          const endDateStr = card.getAttribute("data-end");
+          const label = card.getAttribute("data-label");
+          
+          const qTxs = activeTxs.filter(t => t.date >= startDateStr && t.date <= endDateStr);
+          let income = 0;
+          let expense = 0;
+          qTxs.forEach(t => {
+            if (t.amount > 0) income += t.amount;
+            else expense += Math.abs(t.amount);
+          });
+          
+          const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", endDateStr);
+          const balance = dailyBalances[endDateStr]?.balance || 0;
+
+          const dayDataSummary = {
+            income,
+            expense,
+            balance,
+            transactions: qTxs
+          };
+
+          CalendarPage.showChoiceModal(
+            label,
+            appInstance,
+            startDateStr,
+            () => {
+              state.txFilters = {
+                search: '',
+                type: 'all',
+                account: 'all',
+                status: 'all',
+                member: 'all',
+                showTrash: false,
+                startDate: startDateStr,
+                endDate: endDateStr
+              };
+              window.location.hash = '#transactions';
+            },
+            () => {
+              const m = parseInt(startDateStr.split('-')[1], 10) - 1;
               state.calendarState.month = m;
               state.calendarState.viewMode = 'days';
               appInstance.renderActivePage();
             },
-            "Ver Dias do Mês"
+            "Ver Dias do Mês",
+            dayDataSummary
           );
         });
       });
     } else {
-      // Click event to show choice popup on day box
       const days = document.querySelectorAll(".calendar-day[data-date]");
       days.forEach(dayCell => {
         dayCell.addEventListener("click", (e) => {
@@ -615,7 +905,6 @@ class CalendarPage {
           const parts = dateStr.split('-');
           const formattedTitle = `${parts[2]}/${parts[1]}/${parts[0]}`;
           
-          // Re-calculate the day's financial summary dynamically for the Choice Modal
           const activeTxs = app.getActiveTransactions();
           const dayTxs = activeTxs.filter(t => t.date === dateStr);
           let income = 0;
@@ -625,7 +914,6 @@ class CalendarPage {
             else expense += Math.abs(t.amount);
           });
           
-          // Calculate daily balance of the specific date
           const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", dateStr);
           const balance = dailyBalances[dateStr]?.balance || 0;
 
@@ -641,7 +929,6 @@ class CalendarPage {
             appInstance,
             dateStr,
             () => {
-              // Filtrar transações por dia
               state.txFilters = {
                 search: '',
                 type: 'all',

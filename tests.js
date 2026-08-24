@@ -81,6 +81,31 @@ test("FinancialEngine.calculateDailyBalances - Projeção de fluxo de caixa", ()
   expect(balances['2026-07-20'].balance).toBe(1300);
 });
 
+test("FinancialEngine.calculateFortnightlyBalances - Fluxo de caixa por quinzenas", () => {
+  const accounts = [new Account({ id: 'a1', name: 'Banco A', initial_balance: 2000 })];
+  const transactions = [
+    new Transaction({ id: 't1', account_id: 'a1', category_id: 'c1', description: 'Adiantamento', amount: 1500, date: '2026-08-05', status: 'confirmed' }),
+    new Transaction({ id: 't2', account_id: 'a1', category_id: 'c2', description: 'Aluguel', amount: -1000, date: '2026-08-10', status: 'confirmed' }),
+    new Transaction({ id: 't3', account_id: 'a1', category_id: 'c1', description: 'Salario Restante', amount: 2500, date: '2026-08-20', status: 'planned' }),
+    new Transaction({ id: 't4', account_id: 'a1', category_id: 'c3', description: 'Cartao Credito', amount: -800, date: '2026-08-25', status: 'planned' })
+  ];
+
+  const fortnights = FinancialEngine.calculateFortnightlyBalances(accounts, transactions, 2026);
+  expect(fortnights.length).toBe(24);
+
+  const agoQ1 = fortnights.find(f => f.periodKey === '2026-08-Q1');
+  expect(agoQ1.income).toBe(1500);
+  expect(agoQ1.expense).toBe(1000);
+  expect(agoQ1.net).toBe(500);
+  expect(agoQ1.endBalance).toBe(2500);
+
+  const agoQ2 = fortnights.find(f => f.periodKey === '2026-08-Q2');
+  expect(agoQ2.income).toBe(2500);
+  expect(agoQ2.expense).toBe(800);
+  expect(agoQ2.net).toBe(1700);
+  expect(agoQ2.endBalance).toBe(4200);
+});
+
 test("FinancialEngine.calculateKPIs - Margem de Decisão e Próxima Receita", () => {
   const accounts = [new Account({ id: 'a1', name: 'Conta', initial_balance: 1000 })];
   const transactions = [
