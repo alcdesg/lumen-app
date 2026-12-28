@@ -149,7 +149,11 @@ class TransactionsPage {
               </button>
             `;
           } else {
+            const seriesKey = app.getRecurringSeriesKey(t);
             actionButtons = `
+              <button class="btn-action-icon open-series-tx-btn" data-series-key="${escapeHtml(seriesKey)}" title="Abrir série mensal (Faturas & Recorrentes)" style="color: var(--accent-secondary);">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
+              </button>
               <button class="btn-action-icon edit-tx-btn" title="Editar movimentação">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
               </button>
@@ -183,9 +187,8 @@ class TransactionsPage {
     const renderHeader = (colKey, label) => {
       const isSorted = sort.column === colKey;
       const arrow = isSorted ? (sort.direction === 'asc' ? ' ▲' : ' ▼') : '';
-      const style = `cursor: pointer; user-select: none; transition: color 0.2s;`;
-      const activeClass = isSorted ? 'style="color: var(--accent-secondary); font-weight: 700;"' : '';
-      return `<th class="sortable-header" data-col="${colKey}" style="${style}" ${activeClass}>${label}${arrow}</th>`;
+      const style = `cursor: pointer; user-select: none; transition: color 0.2s;${isSorted ? ' color: var(--accent-secondary); font-weight: 700;' : ''}`;
+      return `<th class="sortable-header" data-col="${colKey}" style="${style}">${label}${arrow}</th>`;
     };
 
     return `
@@ -193,11 +196,16 @@ class TransactionsPage {
         
         <!-- Top Toolbar with Actions and Filters -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; padding: 4px 0;">
-          <div style="display: flex; align-items: center; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
             <button class="btn btn-secondary" id="tx-export-csv-btn" style="padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;" title="Exportar tabela atual para planilha (Excel)">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M19 12v7H5v-7H3v7c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2v-7h-2zm-6 .67l2.59-2.58L17 11.5l-5 5-5-5 1.41-1.41L11 12.67V3h2v9.67z"/></svg>
               Exportar CSV
             </button>
+            ${app.canEdit() ? `
+              <button class="btn btn-secondary" id="tx-open-recurring-btn" style="padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px; border-color: var(--accent-primary); color: var(--accent-secondary);" title="Abrir editor de faturas recorrentes e compras parceladas">
+                💳 Faturas & Parcelas
+              </button>
+            ` : ''}
           </div>
           
           <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
@@ -466,6 +474,27 @@ class TransactionsPage {
           state.txSort.direction = col === 'amount' || col === 'date' ? 'desc' : 'asc';
         }
         appInstance.renderActivePage();
+      });
+    });
+
+    // Quick jump to Recurring & Installments page
+    const openRecBtn = document.getElementById("tx-open-recurring-btn");
+    if (openRecBtn) {
+      openRecBtn.addEventListener("click", () => {
+        if (typeof appInstance.openRecurringSeries === 'function') {
+          appInstance.openRecurringSeries(null, 'grid');
+        } else {
+          window.location.hash = '#recurring';
+        }
+      });
+    }
+
+    document.querySelectorAll(".open-series-tx-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-series-key");
+        if (typeof appInstance.openRecurringSeries === 'function') {
+          appInstance.openRecurringSeries(key, 'grid');
+        }
       });
     });
 

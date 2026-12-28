@@ -166,9 +166,15 @@ class ApplicationController {
     // 1. Is any modal overlay active?
     if (document.querySelector('.modal-overlay.active')) return true;
 
-    // 2. Is user actively reviewing/checking CSV reconciliation rows?
+    // 2. Is user actively reviewing/checking CSV reconciliation rows or holding unsaved recurring batch edits?
     if (this.state.currentTab === 'import' && this.state.importState && this.state.importState.status === 'validating') {
       return true;
+    }
+    if (this.state.currentTab === 'recurring' && this.state.recurringState) {
+      const rs = this.state.recurringState;
+      if (Object.keys(rs.pendingEdits || {}).length > 0 || (rs.pendingNewMonths || []).length > 0) {
+        return true;
+      }
     }
 
     // 3. Is any input, select or textarea currently focused?
@@ -291,10 +297,6 @@ class ApplicationController {
         html = TasksPage.render(this.app, this.state);
         pageClass = TasksPage;
         break;
-      case 'ai':
-        html = AiPage.render(this.app, this.state);
-        pageClass = AiPage;
-        break;
       case 'calendar':
         html = CalendarPage.render(this.app, this.state);
         pageClass = CalendarPage;
@@ -306,6 +308,10 @@ class ApplicationController {
       case 'transactions':
         html = TransactionsPage.render(this.app, this.state);
         pageClass = TransactionsPage;
+        break;
+      case 'recurring':
+        html = RecurringPage.render(this.app, this.state);
+        pageClass = RecurringPage;
         break;
       case 'accounts':
         html = AccountsPage.render(this.app, this.state);
@@ -815,6 +821,36 @@ class ApplicationController {
    * 
    * @param {string} dateStr Optional date format YYYY-MM-DD
    */
+  openBalanceReconcileModal(accountId = null) {
+    if (typeof BalanceReconcileModal !== 'undefined') {
+      BalanceReconcileModal.open(this.app, this, accountId);
+    }
+  }
+
+  openRecurringSeries(seriesKey = null, mode = 'grid') {
+    const seriesList = this.app.getRecurringSeries();
+    const rs = RecurringPage._ensureState(this.state, seriesList);
+    rs.activeMode = mode;
+    if (seriesKey) {
+      rs.selectedSeriesKey = seriesKey;
+      rs.pendingEdits = {};
+      rs.pendingNewMonths = [];
+      rs.unlockedTxIds = [];
+      rs.searchSeries = '';
+      const found = seriesList.find(s => s.key === seriesKey);
+      if (found) {
+        rs.installmentForm.targetMode = 'existing';
+        rs.installmentForm.seriesKey = seriesKey;
+        rs.installmentForm.dueDay = found.typicalDay;
+      }
+    }
+    if (window.location.hash === '#recurring') {
+      this.renderActivePage();
+    } else {
+      window.location.hash = '#recurring';
+    }
+  }
+
   openQuickAddModal(dateStr = '') {
     if (!this.app.canEdit()) {
       alert("Acesso restrito: seu perfil possui apenas permissão de leitura.");

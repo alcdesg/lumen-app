@@ -199,7 +199,12 @@ class TasksPage {
               <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background-color:var(--color-income);"></span>
               Previsões de Fluxo Futuro (YTG) ${HelpHint.render('Suas receitas e despesas planejadas para os próximos meses. Ajudam a prever o caixa e calcular a Margem de Decisão do casal.', 'top')}
             </h4>
-            <div style="display: flex; align-items: center; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              ${app.canEdit() ? `
+                <button type="button" id="tasks-open-recurring-btn" class="btn btn-secondary" style="padding: 6px 12px; font-size: 11px; border-color: var(--accent-primary); color: var(--accent-secondary);">
+                  💳 Faturas & Parcelas (Tela Única)
+                </button>
+              ` : ''}
               <label for="future-month-filter" style="font-size: 12px; color: var(--text-secondary); font-weight: 600;">Filtrar Mês:</label>
               <select id="future-month-filter" style="padding: 6px 12px; font-size: 12px; border: 1px solid var(--border-color); background-color: var(--bg-sidebar); color: var(--text-main); border-radius: 6px; cursor: pointer; min-width: 140px;">
                 <option value="">Todas Previsões</option>
@@ -534,7 +539,18 @@ class TasksPage {
       });
     });
 
-    // 6. Handle future month filter change
+    // 6. Handle future month filter change & shortcut to Recurring page
+    const tasksOpenRecurringBtn = document.getElementById("tasks-open-recurring-btn");
+    if (tasksOpenRecurringBtn) {
+      tasksOpenRecurringBtn.addEventListener("click", () => {
+        if (typeof appInstance.openRecurringSeries === 'function') {
+          appInstance.openRecurringSeries(null, 'grid');
+        } else {
+          window.location.hash = '#recurring';
+        }
+      });
+    }
+
     const futureMonthFilter = document.getElementById("future-month-filter");
     if (futureMonthFilter) {
       futureMonthFilter.addEventListener("change", (e) => {

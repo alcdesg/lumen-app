@@ -1344,4 +1344,510 @@ class LumenApp {
     await this.save();
     return promotedResults;
   }
+
+  // --- Recurring Series, Batch Monthly Editor & Installment Planner (Phase 2) ---
+
+  /**
+   * Builds a valid YYYY-MM-DD clamping day to the last calendar day of the target month
+   * (e.g., day 31 in Feb 2026 -> 2026-02-28; Feb 2028 -> 2028-02-29).
+   */
+  static buildClampedDate(year, month1Based, day) {
+    const y = Number(year);
+    const m = Number(month1Based);
+    const d = Math.max(1, Math.min(31, Number(day) || 1));
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const clampedDay = Math.min(d, lastDay);
+    return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+  }
+
+  /**
+   * Advances a YYYY-MM string by offsetMonths (can be positive or negative).
+   */
+  static addMonthsToKey(monthKey, offsetMonths) {
+    const [y, m] = monthKey.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, (m - 1) + Number(offsetMonths), 1));
+    return {
+      year: dt.getUTCFullYear(),
+      month: dt.getUTCMonth() + 1,
+      monthKey: `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`
+    };
+  }
+
+  /**
+   * Computes canonical series key separating cards/bills by (description, member, category, account, type).
+   */
+  getRecurringSeriesKey(tx) {
+    const type = Number(tx.amount) >= 0 ? 'income' : 'expense';
+    return [
+      normalizeName(tx.description),
+      normalizeName(tx.member || 'Casal'),
+      tx.category_id || '',
+      tx.account_id || '',
+      type
+    ].join('||');
+  }
+
+  /**
+   * Groups active transactions into logical recurring series (credit cards, bills, salaries).
+   */
+  getRecurringSeries() {
+    const activeTxs = this.getActiveTransactions();
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const map = new Map();
+
+    for (const tx of activeTxs) {
+      const key = this.getRecurringSeriesKey(tx);
+      if (!map.has(key)) {
+        const cat = this.categories.find(c => c.id === tx.category_id);
+        const acc = this.accounts.find(a => a.id === tx.account_id);
+        map.set(key, {
+          key,
+          description: tx.description,
+          member: tx.member || 'Casal',
+          category_id: tx.category_id,
+          categoryName: cat ? cat.name : 'Sem Categoria',
+          account_id: tx.account_id,
+          accountName: acc ? acc.name : 'Sem Conta',
+          type: tx.amount >= 0 ? 'income' : 'expense',
+          transactions: []
+        });
+      }
+      map.get(key).transactions.push(tx);
+    }
+
+    const seriesList = Array.from(map.values()).map(series => {
+      series.transactions.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+
+      // Compute modal (most frequent) due day
+      const dayFreq = new Map();
+      series.transactions.forEach(t => {
+        const d = parseInt((t.date || '').split('-')[2], 10) || 1;
+        dayFreq.set(d, (dayFreq.get(d) || 0) + 1);
+      });
+      let typicalDay = 1;
+      let maxCount = -1;
+      for (const [day, count] of dayFreq.entries()) {
+        if (count > maxCount || (count === maxCount && day < typicalDay)) {
+          maxCount = count;
+          typicalDay = day;
+        }
+      }
+
+      const lastTx = series.transactions[series.transactions.length - 1];
+      const futurePlannedCount = series.transactions.filter(
+        t => t.status === 'planned' && t.date >= todayStr
+      ).length;
+
+      return {
+        ...series,
+        typicalDay,
+        count: series.transactions.length,
+        futurePlannedCount,
+        lastAmount: lastTx ? Math.abs(lastTx.amount) : 0,
+        lastDate: lastTx ? lastTx.date : null
+      };
+    });
+
+    // Sort: Credit cards first, then series with multiple months, then alphabetically
+    seriesList.sort((a, b) => {
+      const aIsCard = normalizeName(a.categoryName).includes('cartao') ? 0 : 1;
+      const bIsCard = normalizeName(b.categoryName).includes('cartao') ? 0 : 1;
+      if (aIsCard !== bIsCard) return aIsCard - bIsCard;
+      if ((b.count > 1) !== (a.count > 1)) return b.count > 1 ? 1 : -1;
+      return a.description.localeCompare(b.description) || a.member.localeCompare(b.member);
+    });
+
+    return seriesList;
+  }
+
+  /**
+   * Atomically validates and saves batch edits + new monthly creations from the Single-Screen Monthly Grid.
+   * Rejects edits to 'confirmed' transactions unless explicitly unlocked via allowConfirmed: true.
+   */
+  async applyRecurringBatchUpdates(updates = [], creations = []) {
+    this._requireEdit('atualizar lançamentos recorrentes em lote');
+
+    if (updates.length === 0 && creations.length === 0) {
+      return { updatedCount: 0, createdCount: 0 };
+    }
+
+    // 1. Validate ALL updates before mutating state
+    const stagedUpdates = [];
+    for (const upd of updates) {
+      const activeTx = this.getActiveTransaction(upd.txId);
+      if (!activeTx) {
+        throw new Error(`Transação ${upd.txId} não encontrada ou inativa.`);
+      }
+      if (activeTx.status === 'confirmed' && !upd.allowConfirmed) {
+        throw new Error(`A fatura de ${activeTx.date} ("${activeTx.description}") já está confirmada e travada. Destrave-a explicitamente para alterar.`);
+      }
+
+      const nextAmount = upd.amount !== undefined ? Number(upd.amount) : activeTx.amount;
+      const nextDate = upd.date !== undefined ? upd.date : activeTx.date;
+      if (!Number.isFinite(nextAmount) || nextAmount === 0) {
+        throw new Error(`Valor inválido para "${activeTx.description}" em ${nextDate}.`);
+      }
+      if (!Transaction.isValidCalendarDate(nextDate)) {
+        throw new Error(`Data inválida "${nextDate}" para "${activeTx.description}".`);
+      }
+
+      const cat = this.categories.find(c => c.id === activeTx.category_id);
+      if (cat && Math.sign(nextAmount) !== Math.sign(activeTx.amount)) {
+        this._validateAmountMatchesCategory(nextAmount, cat);
+      }
+
+      stagedUpdates.push({ txId: upd.txId, amount: nextAmount, date: nextDate });
+    }
+
+    // 2. Validate ALL new creations before mutating state
+    const stagedCreations = [];
+    for (const cr of creations) {
+      const acc = this.accounts.find(a => a.id === cr.account_id && a.is_active);
+      if (!acc) throw new Error('Conta inválida ou inativa ao criar novo mês.');
+      const cat = this.categories.find(c => c.id === cr.category_id && c.is_active);
+      if (!cat) throw new Error('Categoria inválida ou inativa ao criar novo mês.');
+
+      const candidate = new Transaction({
+        account_id: cr.account_id,
+        category_id: cr.category_id,
+        description: cr.description,
+        amount: Number(cr.amount),
+        date: cr.date,
+        status: cr.status || 'planned',
+        member: cr.member || 'Casal',
+        version: 1,
+        is_active: true,
+        created_by_user: this.currentUserEmail
+      });
+      candidate.validate();
+      this._validateAmountMatchesCategory(candidate.amount, cat);
+      stagedCreations.push(candidate);
+    }
+
+    // 3. Commit mutations in memory and persist in ONE single save()
+    for (const upd of stagedUpdates) {
+      this.updateTransaction(upd.txId, { amount: upd.amount, date: upd.date });
+    }
+    for (const tx of stagedCreations) {
+      this.transactions.push(tx);
+    }
+
+    await this.save();
+    return {
+      updatedCount: stagedUpdates.length,
+      createdCount: stagedCreations.length
+    };
+  }
+
+  /**
+   * Computes a pure read-only preview of an installment plan (Nx) month by month.
+   * Splits total amounts in integer centavos (remainder cents placed on installment #1).
+   */
+  previewInstallmentPlan({
+    seriesKey = null,
+    description,
+    account_id,
+    category_id,
+    member = 'Casal',
+    type = 'expense',
+    inputMode = 'installment', // 'installment' | 'total'
+    amount,
+    installments,
+    startMonth, // 'YYYY-MM'
+    dueDay = 1,
+    allowConfirmed = false
+  }) {
+    const numInstallments = parseInt(installments, 10);
+    if (!Number.isInteger(numInstallments) || numInstallments < 1 || numInstallments > 60) {
+      throw new Error('O número de parcelas deve ser um inteiro entre 1 e 60.');
+    }
+
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      throw new Error('O valor informado deve ser maior que zero.');
+    }
+
+    if (!startMonth || !/^\d{4}-\d{2}$/.test(startMonth)) {
+      throw new Error('Informe o mês inicial no formato AAAA-MM.');
+    }
+
+    // Resolve target metadata from existing series (if selected) or explicit fields
+    let targetMeta = { description, account_id, category_id, member, type };
+    let seriesTxs = [];
+
+    if (seriesKey) {
+      const series = this.getRecurringSeries().find(s => s.key === seriesKey);
+      if (!series) {
+        throw new Error('A série selecionada não foi encontrada.');
+      }
+      targetMeta = {
+        description: series.description,
+        account_id: series.account_id,
+        category_id: series.category_id,
+        member: series.member,
+        type: series.type
+      };
+      seriesTxs = series.transactions;
+    } else {
+      if (!description || !String(description).trim()) {
+        throw new Error('Informe a descrição do cartão ou lançamento.');
+      }
+      if (!account_id) throw new Error('Selecione a conta.');
+      if (!category_id) throw new Error('Selecione a categoria.');
+      // Also match any existing active transactions with the same canonical key
+      const syntheticKey = this.getRecurringSeriesKey({
+        description,
+        member,
+        category_id,
+        account_id,
+        amount: type === 'income' ? 1 : -1
+      });
+      const existingSeries = this.getRecurringSeries().find(s => s.key === syntheticKey);
+      if (existingSeries) {
+        seriesTxs = existingSeries.transactions;
+      }
+    }
+
+    // Exact centavos split
+    const sign = targetMeta.type === 'income' ? 1 : -1;
+    const perParcelCents = [];
+    if (inputMode === 'total') {
+      const totalCents = FinancialEngine.toCents(Math.abs(numericAmount));
+      const baseCents = Math.floor(totalCents / numInstallments);
+      const remainderCents = totalCents - baseCents * numInstallments;
+      for (let i = 0; i < numInstallments; i++) {
+        const cents = i === 0 ? baseCents + remainderCents : baseCents;
+        if (cents <= 0) {
+          throw new Error('O valor total é muito baixo para dividir nesse número de parcelas.');
+        }
+        perParcelCents.push(cents);
+      }
+    } else {
+      const parcelCents = FinancialEngine.toCents(Math.abs(numericAmount));
+      for (let i = 0; i < numInstallments; i++) {
+        perParcelCents.push(parcelCents);
+      }
+    }
+
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const clampedDueDay = Math.max(1, Math.min(31, parseInt(dueDay, 10) || 1));
+
+    const steps = [];
+    let totalAddedCents = 0;
+    let sumCount = 0;
+    let createCount = 0;
+    let lockedCount = 0;
+
+    for (let i = 0; i < numInstallments; i++) {
+      const { year, month, monthKey } = LumenApp.addMonthsToKey(startMonth, i);
+      const parcelCents = perParcelCents[i];
+      const targetDate = LumenApp.buildClampedDate(year, month, clampedDueDay);
+
+      // Find matching transactions in this calendar month
+      const monthCandidates = seriesTxs.filter(t => (t.date || '').startsWith(monthKey));
+      let matchedTx = null;
+      if (monthCandidates.length === 1) {
+        matchedTx = monthCandidates[0];
+      } else if (monthCandidates.length > 1) {
+        // Pick the transaction whose day of month is closest to clampedDueDay
+        matchedTx = [...monthCandidates].sort((a, b) => {
+          const dayA = parseInt(a.date.split('-')[2], 10) || 1;
+          const dayB = parseInt(b.date.split('-')[2], 10) || 1;
+          return Math.abs(dayA - clampedDueDay) - Math.abs(dayB - clampedDueDay);
+        })[0];
+      }
+
+      if (matchedTx) {
+        const currentCents = FinancialEngine.toCents(matchedTx.amount);
+        const signedParcelCents = sign * parcelCents;
+        const newCents = currentCents + signedParcelCents;
+        const isConfirmed = matchedTx.status === 'confirmed';
+        const isLocked = isConfirmed && !allowConfirmed;
+
+        if (isLocked) lockedCount++;
+        else {
+          sumCount++;
+          totalAddedCents += parcelCents;
+        }
+
+        steps.push({
+          installmentNum: i + 1,
+          totalInstallments: numInstallments,
+          monthKey,
+          date: matchedTx.date,
+          parcelAmount: FinancialEngine.fromCents(parcelCents),
+          signedParcelAmount: FinancialEngine.fromCents(signedParcelCents),
+          existingTxId: matchedTx.id,
+          currentAmount: FinancialEngine.fromCents(currentCents),
+          newAmount: FinancialEngine.fromCents(newCents),
+          isConfirmed,
+          action: isLocked ? 'locked_confirmed' : 'sum'
+        });
+      } else {
+        const signedParcelCents = sign * parcelCents;
+        const status = targetDate <= todayStr ? 'confirmed' : 'planned';
+        createCount++;
+        totalAddedCents += parcelCents;
+
+        steps.push({
+          installmentNum: i + 1,
+          totalInstallments: numInstallments,
+          monthKey,
+          date: targetDate,
+          parcelAmount: FinancialEngine.fromCents(parcelCents),
+          signedParcelAmount: FinancialEngine.fromCents(signedParcelCents),
+          existingTxId: null,
+          currentAmount: 0,
+          newAmount: FinancialEngine.fromCents(signedParcelCents),
+          status,
+          isConfirmed: false,
+          action: 'create'
+        });
+      }
+    }
+
+    return {
+      targetMeta,
+      steps,
+      totalAdded: FinancialEngine.fromCents(totalAddedCents),
+      sumCount,
+      createCount,
+      lockedCount
+    };
+  }
+
+  /**
+   * Executes an installment plan atomically: sums onto existing monthly invoices
+   * and creates planned transactions for future months that don't exist yet (1 single save).
+   */
+  async applyInstallmentPlan(plan) {
+    this._requireEdit('lançar compras parceladas');
+    const preview = this.previewInstallmentPlan(plan);
+
+    if (preview.lockedCount > 0 && !plan.allowConfirmed) {
+      throw new Error(
+        `Existem ${preview.lockedCount} mês(es) já Realizados (confirmados) no período. ` +
+        `Altere o mês inicial ou marque a opção para destravar meses realizados.`
+      );
+    }
+
+    const updates = [];
+    const creations = [];
+
+    for (const step of preview.steps) {
+      if (step.action === 'sum' && step.existingTxId) {
+        updates.push({
+          txId: step.existingTxId,
+          amount: step.newAmount,
+          date: step.date,
+          allowConfirmed: Boolean(plan.allowConfirmed)
+        });
+      } else if (step.action === 'create') {
+        creations.push({
+          account_id: preview.targetMeta.account_id,
+          category_id: preview.targetMeta.category_id,
+          description: preview.targetMeta.description,
+          amount: step.newAmount,
+          date: step.date,
+          status: step.status || 'planned',
+          member: preview.targetMeta.member || 'Casal'
+        });
+      }
+    }
+
+    const result = await this.applyRecurringBatchUpdates(updates, creations);
+    return {
+      ...result,
+      totalAdded: preview.totalAdded,
+      stepsCount: preview.steps.length
+    };
+  }
+
+  // --- Manual Bank Balance Reconciliation (Daily Grain) ---
+
+  /**
+   * Returns confirmed balance up to targetDate + any overdue planned items up to targetDate.
+   */
+  getAccountReconciliationSnapshot(accountId, targetDate) {
+    const acc = this.accounts.find(a => a.id === accountId && a.is_active);
+    if (!acc) throw new Error('Conta não encontrada ou inativa.');
+
+    const refDate = targetDate || FinancialEngine.formatDate(new Date());
+    if (!Transaction.isValidCalendarDate(refDate)) {
+      throw new Error('Data de referência inválida.');
+    }
+
+    const activeTxs = this.getActiveTransactions().filter(
+      t => t.account_id === accountId && t.date <= refDate
+    );
+
+    const confirmedCents =
+      FinancialEngine.toCents(acc.initial_balance) +
+      activeTxs
+        .filter(t => t.status === 'confirmed')
+        .reduce((sum, t) => sum + FinancialEngine.toCents(t.amount), 0);
+
+    const overduePlanned = activeTxs.filter(t => t.status === 'planned');
+    const overduePlannedCents = overduePlanned.reduce(
+      (sum, t) => sum + FinancialEngine.toCents(t.amount),
+      0
+    );
+
+    return {
+      account: acc,
+      targetDate: refDate,
+      confirmedBalance: FinancialEngine.fromCents(confirmedCents),
+      overduePlannedCount: overduePlanned.length,
+      overduePlannedTotal: FinancialEngine.fromCents(overduePlannedCents),
+      consolidatedBalance: FinancialEngine.fromCents(confirmedCents + overduePlannedCents)
+    };
+  }
+
+  /**
+   * Manually reconciles an account's balance on targetDate by posting a single
+   * confirmed 'Ajuste de Conciliação' transaction for the exact difference.
+   */
+  async reconcileAccountBalance({ accountId, targetDate, realBalance, note = '' }) {
+    this._requireEdit('conciliar saldo bancário');
+
+    const parsedReal = Number(realBalance);
+    if (!Number.isFinite(parsedReal)) {
+      throw new Error('Informe um saldo real numérico válido.');
+    }
+
+    const snapshot = this.getAccountReconciliationSnapshot(accountId, targetDate);
+    const diffCents = FinancialEngine.toCents(parsedReal) - FinancialEngine.toCents(snapshot.confirmedBalance);
+    const diff = FinancialEngine.fromCents(diffCents);
+
+    if (diffCents === 0) {
+      return { adjusted: false, diff: 0, transaction: null };
+    }
+
+    const catType = diff > 0 ? 'income' : 'expense';
+    const canonicalCatName = 'Ajuste de Conciliação';
+    let cat = this.categories.find(
+      c => normalizeName(c.name) === normalizeName(canonicalCatName) && c.type === catType && c.is_active
+    );
+    if (!cat) {
+      cat = this.addCategory({ name: canonicalCatName, type: catType });
+    }
+
+    const cleanNote = typeof note === 'string' ? note.trim() : '';
+    const description = cleanNote
+      ? `Ajuste de Conciliação — ${cleanNote}`
+      : 'Ajuste de Conciliação';
+
+    const tx = this.addTransaction({
+      account_id: accountId,
+      category_id: cat.id,
+      description,
+      amount: diff,
+      date: snapshot.targetDate,
+      status: 'confirmed',
+      member: 'Casal'
+    });
+
+    await this.save();
+    return { adjusted: true, diff, transaction: tx };
+  }
 }

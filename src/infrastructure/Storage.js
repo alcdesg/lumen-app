@@ -453,6 +453,7 @@ class Storage {
     localStorage.removeItem("lumen_scenario_items");
     localStorage.removeItem("lumen_settings");
     localStorage.removeItem("lumen_chat_history");
+    localStorage.removeItem("lumen_gemini_key");
   }
 
   async signUpUser(email, password) {

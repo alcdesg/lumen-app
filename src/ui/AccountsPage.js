@@ -18,11 +18,18 @@ class AccountsPage {
               <div style="font-weight: 600; font-size:14px;">${escapeHtml(acc.name)}</div>
               <div style="font-size: 11px; color: var(--text-muted); margin-top:2px;">Saldo Inicial: ${formattedInitial}</div>
             </div>
-            ${isAdmin ? `
-              <button class="btn-action-icon btn-delete delete-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Excluir conta">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-              </button>
-            ` : ''}
+            <div style="display: flex; align-items: center; gap: 8px;">
+              ${canEdit ? `
+                <button type="button" class="btn btn-secondary reconcile-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Conciliar saldo real do banco" style="padding: 4px 10px; font-size: 11px; height: auto;">
+                  ⚖️ Conciliar
+                </button>
+              ` : ''}
+              ${isAdmin ? `
+                <button class="btn-action-icon btn-delete delete-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Excluir conta">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+                </button>
+              ` : ''}
+            </div>
           </div>
         `;
       });
@@ -269,6 +276,15 @@ class AccountsPage {
         }
       });
     }
+
+    document.querySelectorAll(".reconcile-acc-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-acc-id");
+        if (appInstance && typeof appInstance.openBalanceReconcileModal === 'function') {
+          appInstance.openBalanceReconcileModal(id);
+        }
+      });
+    });
 
     document.querySelectorAll(".delete-acc-btn").forEach(btn => {
       btn.addEventListener("click", () => {

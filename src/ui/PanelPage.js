@@ -113,7 +113,8 @@ class PanelPage {
       txsHtml += `</div>`;
     }
 
-    // 5. Render Accounts Summary
+    // 5. Render Accounts Summary (with on-demand Conciliar Saldo trigger)
+    const canEdit = app.canEdit();
     let accountsHtml = `<div class="acc-list">`;
     app.accounts.filter(a => a.is_active).forEach(acc => {
       const accTxs = activeTxs.filter(t => t.account_id === acc.id && t.date <= today);
@@ -123,9 +124,16 @@ class PanelPage {
       const formattedAccBal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(accBalance);
       
       accountsHtml += `
-        <div class="acc-row-item">
+        <div class="acc-row-item" style="gap: 8px;">
           <span class="acc-name">${escapeHtml(acc.name)}</span>
-          <span class="acc-val ${accBalance >= 0 ? '' : 'amount-out'}">${formattedAccBal}</span>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="acc-val ${accBalance >= 0 ? '' : 'amount-out'}">${formattedAccBal}</span>
+            ${canEdit ? `
+              <button type="button" class="btn btn-secondary panel-reconcile-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Conciliar saldo real do banco nesta conta" style="padding: 3px 8px; font-size: 10px; height: auto;">
+                Conciliar
+              </button>
+            ` : ''}
+          </div>
         </div>
       `;
     });
@@ -261,18 +269,24 @@ class PanelPage {
       </div>
     `;
 
-    // 5.9 Calculate Category Distribution (Current Month based on system date)
+    // 5.9 Calculate Category Distribution (Current Month, isolating 'Ajuste de Conciliação' from spending charts)
     const currentMonthKey = today.substring(0, 7);
     const categorySums = {};
     let totalMonthExpense = 0;
+    let monthReconcileAdjustCents = 0;
 
     activeTxs.forEach(t => {
-      if (t.date.startsWith(currentMonthKey) && t.amount < 0) {
-        const catId = t.category_id;
-        const cat = app.categories.find(c => c.id === catId);
+      if (t.date.startsWith(currentMonthKey)) {
+        const cat = app.categories.find(c => c.id === t.category_id);
         const catName = cat ? cat.name : 'Sem Categoria';
-        categorySums[catName] = (categorySums[catName] || 0) + Math.abs(t.amount);
-        totalMonthExpense += Math.abs(t.amount);
+        if (normalizeName(catName) === 'ajuste de conciliacao') {
+          monthReconcileAdjustCents += FinancialEngine.toCents(t.amount);
+          return;
+        }
+        if (t.amount < 0) {
+          categorySums[catName] = (categorySums[catName] || 0) + Math.abs(t.amount);
+          totalMonthExpense += Math.abs(t.amount);
+        }
       }
     });
 
@@ -387,6 +401,17 @@ class PanelPage {
         `;
       });
     }
+    if (monthReconcileAdjustCents !== 0) {
+      const adjVal = FinancialEngine.fromCents(monthReconcileAdjustCents);
+      const adjFmt = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(adjVal));
+      const adjSign = adjVal > 0 ? '+' : '-';
+      categoryBreakdownHtml += `
+        <div style="margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border-color); font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
+          <span>⚖️ Ajuste de Conciliação no mês (isolado dos gastos)</span>
+          <strong style="color: ${adjVal >= 0 ? 'var(--color-income)' : 'var(--color-expense)'};">${adjSign}${adjFmt}</strong>
+        </div>
+      `;
+    }
     categoryBreakdownHtml += '</div>';
 
     // 7. Return Page HTML
@@ -492,7 +517,14 @@ class PanelPage {
     `;
   }
 
-  static initEvents(app, appInstance) {
-    // Panel page has no specific interactive elements other than quick actions, which are global
+  static initEvents(app, state, appInstance) {
+    document.querySelectorAll('.panel-reconcile-acc-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const accId = btn.getAttribute('data-acc-id');
+        if (appInstance && typeof appInstance.openBalanceReconcileModal === 'function') {
+          appInstance.openBalanceReconcileModal(accId);
+        }
+      });
+    });
   }
 }

@@ -470,17 +470,6 @@ test("LumenApp - findMatchingPlannedTransaction & CSV reconciliation + Append-On
   expect(editedAfterRollback.version).toBe(4);
 });
 
-test("AiPage - formatMarkdown & escapeHtml", () => {
-  const rawText = "Olá **Paula** e **Alcides**!\n* Dica 1\n- Dica 2\n\nFim.";
-  const formatted = AiPage.formatMarkdown(rawText);
-
-  expect(formatted.includes("<strong>Paula</strong>")).toBe(true);
-  expect(formatted.includes("<strong>Alcides</strong>")).toBe(true);
-  expect(formatted.includes('<li style="margin-left: 20px; margin-bottom: 4px;">Dica 1</li>')).toBe(true);
-  expect(formatted.includes('<li style="margin-left: 20px; margin-bottom: 4px;">Dica 2</li>')).toBe(true);
-  expect(formatted.includes("<br><br>")).toBe(true);
-});
-
 test("LumenApp - findMatchingPlannedTransaction Guardrails (Strict Month & Fuzzy description)", async () => {
   const app = new LumenApp(new MockStorage());
   await app.init();
@@ -583,6 +572,133 @@ test("Cenários - Ponte 1 e Ponte 2: Sem Dupla Contagem Após Promoção", async
   expect(juxAfter.timeline[1].realBalance).toBe(13000);
   expect(juxAfter.timeline[1].hypotheticalBalance).toBe(10000);
   expect(juxAfter.hypotheticalBalance).toBe(10000);
+});
+
+// 7. Fase 2: Faturas & Recorrentes, Parcelamento Nx e Conciliação de Saldo
+test("Recorrentes - getRecurringSeries separa cartões de mesmo nome entre membros diferentes", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: 'Conta Corrente', initial_balance: 5000 });
+  const catCard = app.addCategory({ name: 'Cartão de Crédito', type: 'expense' });
+
+  app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Nubank', amount: -1200, date: '2026-08-01', status: 'planned', member: 'Casal' });
+  app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Nubank', amount: -1100, date: '2026-09-01', status: 'planned', member: 'Casal' });
+  app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Nubank', amount: -500, date: '2026-08-25', status: 'planned', member: 'Alcides' });
+  await app.save();
+
+  const series = app.getRecurringSeries();
+  expect(series.length).toBe(2);
+
+  const casalCard = series.find(s => s.member === 'Casal');
+  const alcidesCard = series.find(s => s.member === 'Alcides');
+  expect(casalCard.count).toBe(2);
+  expect(casalCard.typicalDay).toBe(1);
+  expect(alcidesCard.count).toBe(1);
+  expect(alcidesCard.typicalDay).toBe(25);
+});
+
+test("Recorrentes - applyRecurringBatchUpdates trava meses confirmados e salva lote atomicamente", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: 'Conta Corrente', initial_balance: 5000 });
+  const catCard = app.addCategory({ name: 'Cartão de Crédito', type: 'expense' });
+
+  const txConfirmed = app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Santander', amount: -800, date: '2026-07-05', status: 'confirmed', member: 'Paula' });
+  const txPlanned = app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Santander', amount: -600, date: '2026-08-05', status: 'planned', member: 'Paula' });
+  await app.save();
+
+  // Attempt to edit confirmed tx without allowConfirmed must throw
+  let threwOnLocked = false;
+  try {
+    await app.applyRecurringBatchUpdates([{ txId: txConfirmed.id, amount: -900, allowConfirmed: false }], []);
+  } catch (e) {
+    threwOnLocked = e.message.includes('travada');
+  }
+  expect(threwOnLocked).toBe(true);
+
+  // Batch edit planned + create new month in 1 single save
+  const res = await app.applyRecurringBatchUpdates(
+    [{ txId: txPlanned.id, amount: -750, date: '2026-08-05', allowConfirmed: false }],
+    [{ account_id: acc.id, category_id: catCard.id, description: 'Santander', amount: -750, date: '2026-09-05', status: 'planned', member: 'Paula' }]
+  );
+  expect(res.updatedCount).toBe(1);
+  expect(res.createdCount).toBe(1);
+  expect(app.getActiveTransaction(txPlanned.id).amount).toBe(-750);
+  expect(app.getActiveTransactions().length).toBe(3);
+});
+
+test("Parcelamento Nx - Centavos exatos (100/3), soma em existentes, criação de novos e clamp Fevereiro", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: 'Conta Corrente', initial_balance: 5000 });
+  const catCard = app.addCategory({ name: 'Cartão de Crédito', type: 'expense' });
+
+  // Only January 2027 exists; Feb and Mar 2027 do NOT exist yet
+  const janTx = app.addTransaction({ account_id: acc.id, category_id: catCard.id, description: 'Itaú', amount: -200, date: '2027-01-31', status: 'planned', member: 'Paula' });
+  await app.save();
+
+  const seriesKey = app.getRecurringSeriesKey(janTx);
+
+  // Split R$ 100.00 total in 3x starting 2027-01 (day 31 -> 33.34 in Jan, 33.33 in Feb-28, 33.33 in Mar-31)
+  const res = await app.applyInstallmentPlan({
+    seriesKey,
+    inputMode: 'total',
+    amount: 100,
+    installments: 3,
+    startMonth: '2027-01',
+    dueDay: 31
+  });
+
+  expect(res.updatedCount).toBe(1);
+  expect(res.createdCount).toBe(2);
+  expect(res.totalAdded).toBe(100);
+
+  const active = app.getActiveTransactions().sort((a, b) => a.date.localeCompare(b.date));
+  expect(active.length).toBe(3);
+  expect(active[0].date).toBe('2027-01-31');
+  expect(active[0].amount).toBe(-233.34); // -200 + (-33.34)
+  expect(active[1].date).toBe('2027-02-28'); // Clamped from 31 to Feb 28!
+  expect(active[1].amount).toBe(-33.33);
+  expect(active[2].date).toBe('2027-03-31');
+  expect(active[2].amount).toBe(-33.33);
+});
+
+test("Conciliação de Saldo - Compara apenas Confirmados até a data e cria Ajuste de Conciliação", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: 'Conta Corrente', initial_balance: 1000 });
+  const cat = app.addCategory({ name: 'Mercado', type: 'expense' });
+
+  app.addTransaction({ account_id: acc.id, category_id: cat.id, description: 'Compra Confirmada', amount: -200, date: '2026-07-10', status: 'confirmed' });
+  app.addTransaction({ account_id: acc.id, category_id: cat.id, description: 'Conta Vencida Não Paga', amount: -150, date: '2026-07-11', status: 'planned' });
+  await app.save();
+
+  // Confirmed balance on 2026-07-12 must be 1000 - 200 = 800 (ignoring planned -150), with overduePlannedCount = 1
+  const snap = app.getAccountReconciliationSnapshot(acc.id, '2026-07-12');
+  expect(snap.confirmedBalance).toBe(800);
+  expect(snap.overduePlannedCount).toBe(1);
+  expect(snap.overduePlannedTotal).toBe(-150);
+
+  // Real bank balance is 745.50 -> must post -54.50 Adjustment
+  const adjRes = await app.reconcileAccountBalance({
+    accountId: acc.id,
+    targetDate: '2026-07-12',
+    realBalance: 745.50,
+    note: 'Extrato Itaú'
+  });
+
+  expect(adjRes.adjusted).toBe(true);
+  expect(adjRes.diff).toBe(-54.5);
+  expect(adjRes.transaction.status).toBe('confirmed');
+  expect(adjRes.transaction.description).toBe('Ajuste de Conciliação — Extrato Itaú');
+
+  // Re-checking snapshot on 2026-07-12 must now match 745.50 exactly!
+  const snapAfter = app.getAccountReconciliationSnapshot(acc.id, '2026-07-12');
+  expect(snapAfter.confirmedBalance).toBe(745.5);
 });
 
 

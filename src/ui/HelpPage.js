@@ -63,6 +63,31 @@ class HelpPage {
 
         </div>
 
+        <!-- Phase 2 Features: Recurring/Installments + Balance Reconciliation -->
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+
+          <div class="section-card">
+            <h3 style="font-size:15px; color: var(--accent-secondary); margin-bottom: 12px; border:none; padding:0;">5. Faturas, Recorrentes & Parcelamentos</h3>
+            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
+              Na aba <strong>Faturas & Recorrentes</strong> vocês podem atualizar vários meses de um cartão ou conta fixa numa <strong>tela única</strong>, sem precisar editar mês a mês separadamente.
+              <br><br>
+              • <strong>Grade Mensal</strong>: edite os valores direto na tabela, replique reajustes adiante e salve tudo em um único lote (meses já Realizados ficam protegidos por cadeado destravável).
+              <br>
+              • <strong>Compra Parcelada (Nx)</strong>: informe o valor total ou da parcela, o cartão e o mês inicial — o sistema soma automaticamente nas faturas já cadastradas e cria os meses futuros faltantes.
+            </p>
+          </div>
+
+          <div class="section-card">
+            <h3 style="font-size:15px; color: var(--color-income); margin-bottom: 12px; border:none; padding:0;">6. Conciliação Manual de Saldo Bancário</h3>
+            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
+              No card <strong>Saldos de Caixa</strong> do Painel (ou em Contas & Categorias), clique em <strong>Conciliar</strong> sempre que quiser bater o saldo do Lumen com o extrato real do banco.
+              <br><br>
+              O sistema compara apenas contra lançamentos <strong>Confirmados</strong> até a data escolhida, avisa caso existam contas <strong>Planejadas</strong> vencidas, e cria um lançamento isolado de <strong>Ajuste de Conciliação</strong> (sem distorcer seus gráficos de despesas).
+            </p>
+          </div>
+
+        </div>
+
         <!-- Passo a Passo Real Data setup -->
         <div class="section-card">
           <h3 style="font-size:16px; margin-bottom:16px; border-bottom:1px solid var(--border-color); padding-bottom:12px;">
