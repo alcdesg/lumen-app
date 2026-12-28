@@ -11,7 +11,8 @@ class SettingsPage {
       const isSbConnected = app.storage.isSupabaseConnected();
       const sbUrl = localStorage.getItem("lumen_supabase_url") || "";
       const sbKey = localStorage.getItem("lumen_supabase_key") || "";
-      const sbEmail = localStorage.getItem("lumen_supabase_email") || "";
+      const sbEmail = app.storage.currentUserEmail || localStorage.getItem("lumen_supabase_email") || "";
+      const isAdmin = app.isAdmin();
 
       return `
         <div class="settings-container animate-fade-in" style="display:flex; flex-direction:column; gap:24px; max-width: 600px; margin: 0 auto; padding: 20px 0;">
@@ -86,13 +87,15 @@ class SettingsPage {
 
           ${isSbConnected ? `
             <div style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;">
-              <div><strong>URL do Projeto:</strong> <span style="font-family: monospace; color: var(--text-main); word-break: break-all;">${sbUrl}</span></div>
-              <div><strong>E-mail Autenticado:</strong> <span style="font-family: monospace; color: var(--text-main);">${sbEmail}</span></div>
+              <div><strong>URL do Projeto:</strong> <span style="font-family: monospace; color: var(--text-main); word-break: break-all;">${escapeHtml(sbUrl)}</span></div>
+              <div><strong>E-mail Autenticado:</strong> <span style="font-family: monospace; color: var(--text-main);">${escapeHtml(sbEmail)}</span></div>
             </div>
             <div style="display: flex; gap: 12px;">
-              <button class="btn btn-primary" id="btn-supabase-migrate" style="flex: 1; padding: 10px; font-size: 12px;">
-                Exportar Dados Locais para Nuvem
-              </button>
+              ${isAdmin ? `
+                <button class="btn btn-primary" id="btn-supabase-migrate" style="flex: 1; padding: 10px; font-size: 12px;">
+                  Exportar Dados Locais para Nuvem
+                </button>
+              ` : ''}
               <button class="btn btn-secondary" id="btn-supabase-disconnect" style="padding: 10px; font-size: 12px; border-color: var(--color-expense); color: var(--color-expense);">
                 Desconectar Nuvem
               </button>
@@ -104,15 +107,15 @@ class SettingsPage {
             <form id="supabase-settings-form" style="display: flex; flex-direction: column; gap: 12px;">
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="sb-settings-url" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase URL</label>
-                <input type="url" id="sb-settings-url" value="${sbUrl}" placeholder="https://your-project.supabase.co" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                <input type="url" id="sb-settings-url" value="${escapeHtml(sbUrl)}" placeholder="https://your-project.supabase.co" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
               </div>
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="sb-settings-key" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase Anon Key</label>
-                <input type="password" id="sb-settings-key" value="${sbKey}" placeholder="eyJhbGciOi..." required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                <input type="password" id="sb-settings-key" value="${escapeHtml(sbKey)}" placeholder="eyJhbGciOi..." required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
               </div>
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="sb-settings-email" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">E-mail do Casal</label>
-                <input type="email" id="sb-settings-email" value="${sbEmail}" placeholder="casal@exemplo.com" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                <input type="email" id="sb-settings-email" value="${escapeHtml(sbEmail)}" placeholder="casal@exemplo.com" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
               </div>
               <div style="display: flex; flex-direction: column; gap: 4px;">
                 <label for="sb-settings-pass" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Senha</label>
@@ -125,7 +128,8 @@ class SettingsPage {
           `}
         </div>
 
-        <!-- JSON Backup Import Card -->
+        ${isAdmin ? `
+        <!-- JSON Backup Import Card (Admin Only) -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
             Importar Banco de Dados Local (JSON)
@@ -156,7 +160,7 @@ class SettingsPage {
           </button>
         </div>
 
-        <!-- Access Control / UAC Settings Card -->
+        <!-- Access Control / UAC Settings Card (Admin Only, never prefill secret in DOM) -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between;">
             <span>Controle de Acesso & UAC</span>
@@ -171,8 +175,8 @@ class SettingsPage {
           
           <form id="settings-uac-config-form" style="display: flex; flex-direction: column; gap: 12px;">
             <div style="display: flex; flex-direction: column; gap: 6px;">
-              <label for="settings-uac-master-pass" style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Senha Mestra do Administrador (UAC)</label>
-              <input type="password" id="settings-uac-master-pass" value="${app.settings.admin_master_password || 'admin123'}" required style="padding: 8px; font-size: 13px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px; font-family: inherit;">
+              <label for="settings-uac-master-pass" style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Nova Senha Mestra do Administrador (UAC)</label>
+              <input type="password" id="settings-uac-master-pass" value="" placeholder="Digite a nova senha mestra (mín. 6 caracteres)" autocomplete="new-password" required style="padding: 8px; font-size: 13px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px; font-family: inherit;">
             </div>
 
             <div style="display: flex; flex-direction: column; gap: 6px;">
@@ -184,10 +188,10 @@ class SettingsPage {
                 </div>
                 ${Object.entries(app.settings.user_roles || {}).map(([email, role]) => `
                   <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; padding-top: 4px;">
-                    <span style="font-family: monospace;">${email}</span>
+                    <span style="font-family: monospace;">${escapeHtml(email)}</span>
                     <div style="display: flex; align-items: center; gap: 8px;">
-                      <span class="badge" style="background: ${role === 'editor' ? 'var(--color-warning-bg)' : 'rgba(255,255,255,0.05)'}; color: ${role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)'};">${role === 'editor' ? 'Editor' : 'Leitor'}</span>
-                      <button type="button" class="remove-role-btn btn" data-email="${email}" style="padding: 2px 6px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
+                      <span class="badge" style="background: ${role === 'editor' ? 'var(--color-warning-bg)' : 'rgba(255,255,255,0.05)'}; color: ${role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)'};">${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}</span>
+                      <button type="button" class="remove-role-btn btn" data-email="${escapeHtml(email)}" style="padding: 2px 6px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
                     </div>
                   </div>
                 `).join("")}
@@ -210,7 +214,6 @@ class SettingsPage {
         </div>
 
         <!-- Cadastro de Novos Usuários Card (Apenas Admin) -->
-        ${app.userRole === 'admin' ? `
           <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
             <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
               Cadastrar Novo Usuário na Nuvem
@@ -265,9 +268,7 @@ class SettingsPage {
                   <tbody>
                     ${(state.usersList || []).map(u => {
                       const emailTrim = u.email ? u.email.toLowerCase().trim() : '';
-                      const role = emailTrim === 'neto_gurgel@hotmail.com' || emailTrim === 'alcides@lumen.com.br'
-                        ? 'admin'
-                        : (app.settings.user_roles || {})[emailTrim] || 'viewer';
+                      const role = app.getUserRole(emailTrim);
                       
                       const roleLabel = role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor');
                       const roleColor = role === 'admin' ? 'var(--color-income)' : (role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)');
@@ -277,14 +278,14 @@ class SettingsPage {
                       
                       return `
                         <tr style="border-bottom: 1px solid var(--border-color);">
-                          <td style="padding: 10px 4px; font-family: monospace; word-break: break-all;">${u.email}</td>
+                          <td style="padding: 10px 4px; font-family: monospace; word-break: break-all;">${escapeHtml(u.email)}</td>
                           <td style="padding: 10px 4px; font-weight: 600; color: ${roleColor};">${roleLabel}</td>
                           <td style="padding: 10px 4px; color: var(--text-secondary);">${lastLogin}</td>
                           <td style="padding: 10px 4px; text-align: right;">
                             ${isMaster ? `
                               <span style="font-size: 10px; color: var(--text-muted); font-style: italic;">Master</span>
                             ` : `
-                              <button type="button" class="btn btn-delete delete-cloud-user-btn" data-user-id="${u.id}" data-user-email="${u.email}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
+                              <button type="button" class="btn btn-delete delete-cloud-user-btn" data-user-id="${escapeHtml(u.id)}" data-user-email="${escapeHtml(u.email)}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
                             `}
                           </td>
                         </tr>
@@ -295,9 +296,8 @@ class SettingsPage {
               </div>
             `}
           </div>
-        ` : ''}
 
-        <!-- Zona de Perigo Card -->
+        <!-- Zona de Perigo Card (Admin Only) -->
         <div class="section-card" style="padding: 24px; border: 1px solid var(--color-expense-bg); background-color: hsla(0, 85%, 60%, 0.03); display: flex; flex-direction: column; gap: 16px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--color-expense);">
             Zona de Perigo
@@ -310,6 +310,7 @@ class SettingsPage {
             Resetar Banco de Dados
           </button>
         </div>
+        ` : ''}
 
       </div>
     `;
@@ -320,7 +321,7 @@ class SettingsPage {
           <div class="section-card" style="border: 1px solid var(--color-expense-bg); background: hsla(0, 85%, 60%, 0.05);">
             <h3 style="color: var(--color-expense);">⚠️ Falha ao Carregar Configurações</h3>
             <p style="font-size: 13px; line-height: 1.5; color: var(--text-secondary); margin-top: 8px;">
-              Ocorreu um erro ao renderizar as configurações: <code>${e.message}</code>
+              Ocorreu um erro ao renderizar as configurações: <code>${escapeHtml(e.message)}</code>
             </p>
             <button class="btn btn-secondary" onclick="window.location.reload()" style="margin-top: 12px; font-size: 12px;">Recarregar Aplicativo</button>
           </div>
@@ -396,21 +397,28 @@ class SettingsPage {
           btn.setAttribute("disabled", "true");
 
           try {
+            // Snapshot local data BEFORE login/init so migration works cleanly
+            const localSnapshot = appInstance.storage.loadFromLocalStorage();
+
             // Log into Supabase
-            await appInstance.storage.loginSupabase(url, key, email, pass);
-            localStorage.setItem("lumen_supabase_email", email);
+            await appInstance.storage.loginSupabase(url, key, email, pass, true);
 
             // Force load of fresh database records from Cloud
             await app.init();
 
-            // Auto-migration check: If Supabase is empty but LocalStorage has data, prompt to migrate
-            if (app.accounts.length === 0 && app.transactions.length === 0) {
-              const localData = appInstance.storage.loadFromLocalStorage();
-              if (localData.accounts.length > 0 || localData.transactions.length > 0) {
-                if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
-                  await appInstance.storage.migrateLocalDataToSupabase();
-                  await app.init(); // Reload from cloud
-                }
+            // Activate Realtime sync
+            appInstance.initializeRealtime();
+
+            // Auto-migration check: Admin-only, checked against unfiltered cloud DB
+            if (
+              app.isAdmin() &&
+              app.allAccounts.length === 0 &&
+              app.allTransactions.length === 0 &&
+              (localSnapshot.accounts.length > 0 || localSnapshot.transactions.length > 0)
+            ) {
+              if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
+                await appInstance.storage.migrateLocalDataToSupabase(localSnapshot, true);
+                await app.init();
               }
             }
 
@@ -418,21 +426,11 @@ class SettingsPage {
             appInstance.updateWelcomeText();
             appInstance.updateSyncUI();
 
-            // Display Supabase sync pill in sidebar and hide OneDrive
-            const sbPill = document.getElementById("supabase-sync-pill");
-            const odPill = document.getElementById("onedrive-sync-pill");
-            if (sbPill) {
-              sbPill.style.display = "flex";
-              sbPill.classList.remove("disconnected");
-              sbPill.classList.add("connected");
-              if (sbPill.querySelector(".pill-text")) sbPill.querySelector(".pill-text").textContent = "Supabase Ativo";
-            }
-            if (odPill) odPill.style.display = "none";
-
             alert("Conectado ao Supabase Cloud com sucesso! Seus dados estão sincronizados.");
             appInstance.renderActivePage();
           } catch (err) {
             alert("Erro de conexão com o Supabase: " + err.message);
+          } finally {
             btn.textContent = originalText;
             btn.removeAttribute("disabled");
           }
@@ -537,26 +535,32 @@ class SettingsPage {
               readJsonFile(fileBat)
             ]);
 
-            // Merge with existing state if some files were not selected
-            const currentData = appInstance.storage.loadFromLocalStorage();
+            if (accounts !== null && !Array.isArray(accounts)) throw new Error("accounts.json deve conter um array JSON válido.");
+            if (categories !== null && !Array.isArray(categories)) throw new Error("categories.json deve conter um array JSON válido.");
+            if (transactions !== null && !Array.isArray(transactions)) throw new Error("transactions.json deve conter um array JSON válido.");
+            if (batches !== null && !Array.isArray(batches)) throw new Error("batches.json deve conter um array JSON válido.");
+
+            // Merge against active in-memory state (preserving scenarios & scenario_items!)
             const dataToSave = {
-              accounts: accounts || currentData.accounts,
-              categories: categories || currentData.categories,
-              transactions: transactions || currentData.transactions,
-              batches: batches || currentData.batches,
-              settings: currentData.settings
+              accounts: accounts !== null ? accounts : app.allAccounts,
+              categories: categories !== null ? categories : app.categories,
+              transactions: transactions !== null ? transactions : app.allTransactions,
+              batches: batches !== null ? batches : app.batches,
+              scenarios: app.scenarios,
+              scenario_items: app.scenarioItems,
+              settings: app.settings,
+              syncSettings: true,
+              isAdmin: app.isAdmin()
             };
 
-            // Save to LocalStorage and Cloud (if connected)
             await appInstance.storage.saveData(dataToSave);
-            
-            // Reinitialize application memory state
             await app.init();
-            
+
             alert("Backup importado e sincronizado com sucesso!");
             appInstance.renderActivePage();
           } catch (err) {
             alert("Falha na importação: " + err.message);
+          } finally {
             btnJsonImport.textContent = originalText;
             btnJsonImport.removeAttribute("disabled");
           }
@@ -570,12 +574,15 @@ class SettingsPage {
       uacForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const newPass = document.getElementById("settings-uac-master-pass").value;
+        if (!newPass || newPass.length < 6) {
+          alert("A senha mestra do UAC deve ter no mínimo 6 caracteres.");
+          return;
+        }
 
-        // Intercept with Windows UAC authorization if not master admin
         app.requestAdminAuthorization("Salvar Configurações UAC", async () => {
           try {
             app.settings.admin_master_password = newPass;
-            await app.save();
+            await app.save({ syncSettings: true });
             alert("Senha mestra do UAC alterada com sucesso!");
             appInstance.renderActivePage();
           } catch (err) {
@@ -598,12 +605,11 @@ class SettingsPage {
           return;
         }
 
-        // Intercept with Windows UAC authorization if not master admin
         app.requestAdminAuthorization("Adicionar Usuário ao Controle de Acesso", async () => {
           try {
             if (!app.settings.user_roles) app.settings.user_roles = {};
             app.settings.user_roles[email] = selectRole.value;
-            await app.save();
+            await app.save({ syncSettings: true });
             alert(`Perfil de acesso para ${email} adicionado com sucesso!`);
             appInstance.renderActivePage();
           } catch (err) {
@@ -619,12 +625,11 @@ class SettingsPage {
       btn.addEventListener("click", (e) => {
         const email = e.currentTarget.getAttribute("data-email");
 
-        // Intercept with Windows UAC authorization if not master admin
         app.requestAdminAuthorization("Remover Usuário do Controle de Acesso", async () => {
           try {
             if (app.settings.user_roles && app.settings.user_roles[email]) {
               delete app.settings.user_roles[email];
-              await app.save();
+              await app.save({ syncSettings: true });
               alert(`Perfil de acesso para ${email} removido.`);
               appInstance.renderActivePage();
             }
@@ -697,7 +702,7 @@ class SettingsPage {
             // 2. Map user role in settings
             if (!app.settings.user_roles) app.settings.user_roles = {};
             app.settings.user_roles[email] = role;
-            await app.save();
+            await app.save({ syncSettings: true });
 
             alert(`Usuário ${email} cadastrado com sucesso na nuvem com papel de ${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}!`);
             
@@ -731,7 +736,7 @@ class SettingsPage {
               // 2. Remover do mapeamento de roles
               if (app.settings.user_roles) {
                 delete app.settings.user_roles[userEmail.toLowerCase().trim()];
-                await app.save();
+                await app.save({ syncSettings: true });
               }
 
               alert(`Usuário ${userEmail} excluído com sucesso!`);

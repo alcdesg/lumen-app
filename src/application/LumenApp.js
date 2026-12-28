@@ -1,11 +1,14 @@
 function normalizeName(str) {
   if (!str) return "";
-  return str
+  return String(str)
     .trim()
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ");
+}
+if (typeof window !== 'undefined') {
+  window.normalizeName = normalizeName;
 }
 
 class LumenApp {
@@ -13,49 +16,63 @@ class LumenApp {
    * @param {Storage} storage Storage manager instance
    */
   constructor(storage) {
-    this.storage = storage;
-    
-    // In-memory data states
+    this.storage = storage || null;
+
+    // Consolidated raw database lists
+    this.allAccounts = [];
+    this.allTransactions = [];
+
+    // Filtered / visible in-memory states
     this.accounts = [];
     this.categories = [];
     this.transactions = [];
     this.batches = [];
     this.scenarios = [];
     this.scenarioItems = [];
-    this.settings = { couple_names: 'Paula & Alcides', admin_master_password: 'admin123', user_roles: {} };
-    
-    // User session & RBAC
+    this.settings = { couple_names: 'Paula & Alcides', user_roles: {} };
+
+    // User session & RBAC (default 'admin' in offline/test mode, 'viewer' when Supabase connected until resolved)
     this.currentUserEmail = null;
-    this.userRole = 'viewer';
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    this.userRole = isSb ? 'viewer' : 'admin';
   }
 
   /**
    * Initializes the application state by loading data from storage.
    */
   async init() {
+    if (!this.storage) return;
     await this.storage.init();
     const data = await this.storage.loadData();
-    
-    // Guardamos a base de dados consolidada bruta
-    this.allAccounts = data.accounts || [];
-    this.allTransactions = data.transactions || [];
+
+    // Consolidated raw data
+    this.allAccounts = Array.isArray(data.accounts) ? data.accounts : [];
+    this.allTransactions = Array.isArray(data.transactions) ? data.transactions : [];
     this.categories = (data.categories || []).map(c => new Category(c));
-    this.batches = data.batches || [];
+    this.batches = Array.isArray(data.batches) ? data.batches : [];
     this.scenarios = (data.scenarios || []).map(s => new Scenario(s));
     this.scenarioItems = (data.scenario_items || []).map(i => new ScenarioItem(i));
-    this.settings = data.settings || { couple_names: 'Paula & Alcides', admin_master_password: 'admin123', user_roles: {} };
+    this.settings = data.settings || { couple_names: 'Paula & Alcides', user_roles: {} };
 
-    // Resolve user session role if logged in
-    const email = localStorage.getItem("lumen_supabase_email") || this.storage.currentUserEmail;
-    if (email) {
-      this.currentUserEmail = email;
-      this.userRole = this.getUserRole(email);
+    // Resolve user session & RBAC from verified Supabase session (never spoofable localStorage)
+    const isSbConnected = typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    const isOdConnected = typeof this.storage.isOneDriveConnected === 'function' && this.storage.isOneDriveConnected();
+
+    if (isSbConnected) {
+      const verifiedEmail = this.storage.currentUserEmail || null;
+      this.currentUserEmail = verifiedEmail;
+      this.userRole = verifiedEmail ? this.getUserRole(verifiedEmail) : 'viewer';
+    } else if (isOdConnected) {
+      this.currentUserEmail = null;
+      this.userRole = 'admin';
     } else {
       this.currentUserEmail = null;
-      this.userRole = 'viewer';
+      // Preserve explicit 'viewer' in Demo Mode; otherwise offline owner/test default
+      if (this.userRole !== 'viewer') {
+        this.userRole = 'admin';
+      }
     }
 
-    // Filtra visibilidade ativa baseada no perfil logado
     this.filterVisibleData();
   }
 
@@ -65,101 +82,101 @@ class LumenApp {
   filterVisibleData() {
     const email = this.currentUserEmail ? this.currentUserEmail.toLowerCase().trim() : '';
 
-    // 1. Filtrar Contas acessíveis
-    const visibleAccounts = this.allAccounts.filter(a => {
-      if (!a.is_active) return false;
-      // Admin master tem acesso irrestrito
+    // 1. Filter accessible accounts
+    const visibleAccounts = (this.allAccounts || []).filter(a => {
+      if (!a || !a.is_active) return false;
       if (this.isAdmin()) return true;
-      // Contas sem allowed_emails são conjuntas
-      if (!a.allowed_emails || a.allowed_emails.length === 0) return true;
-      
-      const normalizedAllowed = a.allowed_emails.map(e => e.toLowerCase().trim());
-      // 1. Match exato de e-mail
-      if (normalizedAllowed.includes(email)) return true;
+      if (!Array.isArray(a.allowed_emails) || a.allowed_emails.length === 0) return true;
 
-      // 2. Fallback: extrair nome amigável do e-mail ativo (ex: paula de paula@lumen.com.br)
-      const friendlyName = email.split('@')[0];
-      if (normalizedAllowed.includes(friendlyName)) return true;
-
-      return false;
+      const normalizedAllowed = a.allowed_emails.map(e => String(e).toLowerCase().trim());
+      return Boolean(email) && normalizedAllowed.includes(email);
     });
 
     this.accounts = visibleAccounts.map(a => new Account(a));
 
-    // 2. Filtrar Transações associadas às contas acessíveis
+    // 2. Filter transactions belonging to accessible accounts
     const visibleAccountIds = new Set(this.accounts.map(a => a.id));
-    const visibleTxs = this.allTransactions.filter(t => {
-      return visibleAccountIds.has(t.account_id);
-    });
+    const visibleTxs = (this.allTransactions || []).filter(t => t && visibleAccountIds.has(t.account_id));
 
     this.transactions = visibleTxs.map(t => new Transaction(t));
   }
 
   /**
-   * Determines user role based on email and settings mapping.
+   * Determines user role based on verified email and settings mapping.
    */
   getUserRole(email) {
     if (!email) return 'viewer';
-    const emailLower = email.toLowerCase().trim();
-    
+    const emailLower = String(email).toLowerCase().trim();
+
     // 1. Master admin check
     const masterAdmins = ['neto_gurgel@hotmail.com', 'alcides@lumen.com.br'];
     if (masterAdmins.includes(emailLower)) {
       return 'admin';
     }
 
-    // 2. Settings mapping check
-    const rolesMap = this.settings.user_roles || {};
+    // 2. Explicit settings role mapping
+    const rolesMap = (this.settings && this.settings.user_roles) || {};
     if (rolesMap[emailLower]) {
       return rolesMap[emailLower];
     }
 
-    // 3. Defaults check (Paula is Editor by default)
-    if (emailLower.includes('paula') || emailLower === 'paula@example.com') {
+    // 3. Exact default editor check for Paula (no broad substring matching)
+    if (emailLower === 'paula@lumen.com.br' || emailLower === 'paula@example.com') {
       return 'editor';
     }
 
-    // 4. Default fallback
     return 'viewer';
   }
 
-  /**
-   * Checks if user has write permissions
-   */
   canEdit() {
     return this.userRole === 'admin' || this.userRole === 'editor';
   }
 
-  /**
-   * Checks if user has admin privileges
-   */
   isAdmin() {
     return this.userRole === 'admin';
   }
 
+  _requireEdit(actionDesc = 'realizar esta operação') {
+    if (!this.canEdit()) {
+      throw new Error(`Permissão negada: seu perfil (Leitor) não pode ${actionDesc}.`);
+    }
+  }
+
+  _requireAdmin(actionDesc = 'realizar esta operação administrativa') {
+    if (!this.isAdmin()) {
+      throw new Error(`Permissão negada: apenas administradores podem ${actionDesc}.`);
+    }
+  }
+
   /**
-   * Intercepts critical actions with a UAC password prompt if not admin.
+   * Intercepts critical actions with a UAC password prompt for admins.
    */
   requestAdminAuthorization(actionName, onSuccess) {
-    // 1. Check if the active user is an admin profile
     if (!this.isAdmin()) {
       alert(`Acesso negado: A ação "${actionName}" requer permissões de Administrador.`);
       return;
     }
 
-    // 2. Administrators must still elevate by entering the admin master password (UAC)
     const uacModal = document.getElementById("uac-modal");
     const uacActionName = document.getElementById("uac-action-name");
     const uacForm = document.getElementById("uac-form");
     const uacPasswordInput = document.getElementById("uac-password");
     const uacCancelBtn = document.getElementById("uac-cancel-btn");
 
+    const runCallbackSafely = async () => {
+      try {
+        await onSuccess();
+      } catch (err) {
+        console.error(`Erro ao executar ação UAC "${actionName}":`, err);
+        alert("Erro ao executar operação: " + (err && err.message ? err.message : err));
+      }
+    };
+
     if (!uacModal) {
-      // Fallback popup if DOM elements aren't present
       const pass = prompt(`Confirmação de segurança UAC: Digite a senha mestra de administração para autorizar a ação "${actionName}":`);
       const expected = this.settings.admin_master_password || "admin123";
       if (pass === expected) {
-        onSuccess();
+        runCallbackSafely();
       } else if (pass !== null) {
         alert("Acesso negado: Senha mestra incorreta.");
       }
@@ -184,7 +201,7 @@ class LumenApp {
 
       if (typedPassword === expected) {
         cleanup();
-        onSuccess();
+        runCallbackSafely();
       } else {
         alert("Senha incorreta. Acesso negado pelo UAC.");
         uacPasswordInput.value = "";
@@ -198,12 +215,43 @@ class LumenApp {
   }
 
   /**
-   * Saves the current memory state back to persistent storage, safely merging with unviewed private data.
+   * Serializes a Transaction instance cleanly to a plain storage object.
    */
-  async save() {
-    // 1. Mesclar alterações das contas ativas de volta na base consolidada bruta (allAccounts)
+  _serializeTransaction(t, rawExisting = null) {
+    return {
+      ...(rawExisting || {}),
+      id: t.id,
+      version: t.version,
+      account_id: t.account_id,
+      category_id: t.category_id,
+      description: t.description,
+      amount: t.amount,
+      date: t.date,
+      status: t.status,
+      is_active: t.is_active,
+      is_deleted: t.is_deleted,
+      parent_id: t.parent_id !== undefined ? t.parent_id : (rawExisting ? rawExisting.parent_id : null),
+      import_batch_id: t.import_batch_id !== undefined ? t.import_batch_id : null,
+      replaced_by_version: t.replaced_by_version !== undefined ? t.replaced_by_version : null,
+      member: t.member,
+      created_at: t.created_at,
+      updated_at: t.updated_at || (rawExisting ? rawExisting.updated_at : new Date().toISOString()),
+      created_by_user: t.created_by_user !== undefined ? t.created_by_user : (rawExisting ? rawExisting.created_by_user : null),
+      ...(t.user_id ? { user_id: t.user_id } : {})
+    };
+  }
+
+  /**
+   * Saves the current memory state back to persistent storage.
+   * Preserves original updated_at timestamps on untouched records and commits
+   * allAccounts/allTransactions only after persistence succeeds.
+   */
+  async save(options = {}) {
+    this._requireEdit('salvar alterações');
+
+    // 1. Stage merged accounts (preserving updated_at)
     const activeAccMap = new Map(this.accounts.map(a => [a.id, a]));
-    const mergedAccounts = this.allAccounts.map(rawA => {
+    const mergedAccounts = (this.allAccounts || []).map(rawA => {
       if (activeAccMap.has(rawA.id)) {
         const accObj = activeAccMap.get(rawA.id);
         return {
@@ -212,13 +260,13 @@ class LumenApp {
           initial_balance: accObj.initial_balance,
           is_active: accObj.is_active,
           allowed_emails: accObj.allowed_emails,
-          updated_at: new Date().toISOString()
+          updated_at: accObj.updated_at || rawA.updated_at
         };
       }
       return rawA;
     });
 
-    const existingRawAccIds = new Set(this.allAccounts.map(a => a.id));
+    const existingRawAccIds = new Set((this.allAccounts || []).map(a => a.id));
     this.accounts.forEach(acc => {
       if (!existingRawAccIds.has(acc.id)) {
         mergedAccounts.push({
@@ -234,73 +282,41 @@ class LumenApp {
       }
     });
 
-    // 2. Mesclar alterações das transações ativas de volta na base consolidada bruta (allTransactions)
+    // 2. Stage merged transactions (preserving original updated_at timestamps!)
     const activeTxMap = new Map(this.transactions.map(t => [`${t.id}-${t.version}`, t]));
-    const mergedTransactions = this.allTransactions.map(rawT => {
+    const mergedTransactions = (this.allTransactions || []).map(rawT => {
       const key = `${rawT.id}-${rawT.version}`;
       if (activeTxMap.has(key)) {
-        const txObj = activeTxMap.get(key);
-        return {
-          ...rawT,
-          account_id: txObj.account_id,
-          category_id: txObj.category_id,
-          description: txObj.description,
-          amount: txObj.amount,
-          date: txObj.date,
-          status: txObj.status,
-          is_active: txObj.is_active,
-          is_deleted: txObj.is_deleted,
-          parent_id: txObj.parent_id,
-          import_batch_id: txObj.import_batch_id,
-          replaced_by_version: txObj.replaced_by_version,
-          member: txObj.member,
-          updated_at: new Date().toISOString()
-        };
+        return this._serializeTransaction(activeTxMap.get(key), rawT);
       }
       return rawT;
     });
 
-    const existingRawTxKeys = new Set(this.allTransactions.map(t => `${t.id}-${t.version}`));
+    const existingRawTxKeys = new Set((this.allTransactions || []).map(t => `${t.id}-${t.version}`));
     this.transactions.forEach(t => {
       const key = `${t.id}-${t.version}`;
       if (!existingRawTxKeys.has(key)) {
-        mergedTransactions.push({
-          id: t.id,
-          version: t.version,
-          account_id: t.account_id,
-          category_id: t.category_id,
-          description: t.description,
-          amount: t.amount,
-          date: t.date,
-          status: t.status,
-          is_active: t.is_active,
-          is_deleted: t.is_deleted,
-          parent_id: t.parent_id,
-          import_batch_id: t.import_batch_id,
-          replaced_by_version: t.replaced_by_version,
-          member: t.member,
-          created_at: t.created_at,
-          updated_at: t.updated_at,
-          created_by_user: t.created_by_user
-        });
+        mergedTransactions.push(this._serializeTransaction(t));
       }
     });
 
+    // Persist FIRST before committing merged arrays in memory
+    if (this.storage) {
+      await this.storage.saveData({
+        accounts: mergedAccounts,
+        categories: this.categories,
+        transactions: mergedTransactions,
+        batches: this.batches,
+        scenarios: this.scenarios,
+        scenario_items: this.scenarioItems,
+        settings: this.settings,
+        syncSettings: Boolean(options.syncSettings),
+        isAdmin: this.isAdmin()
+      });
+    }
+
     this.allAccounts = mergedAccounts;
     this.allTransactions = mergedTransactions;
-
-    // Gravar base consolidada no Supabase/OneDrive/LocalStorage
-    await this.storage.saveData({
-      accounts: this.allAccounts,
-      categories: this.categories,
-      transactions: this.allTransactions,
-      batches: this.batches,
-      scenarios: this.scenarios,
-      scenario_items: this.scenarioItems,
-      settings: this.settings
-    });
-
-    // Re-filtrar views locais
     this.filterVisibleData();
   }
 
@@ -308,34 +324,49 @@ class LumenApp {
    * Updates the couple names in settings
    */
   async updateCoupleNames(names) {
+    this._requireEdit('alterar o nome do casal');
     this.settings.couple_names = names ? names.trim() : "Paula & Alcides";
-    await this.save();
+    await this.save({ syncSettings: true });
   }
 
   // --- Account Management ---
 
   addAccount({ name, initial_balance, allowed_emails = [] }) {
+    this._requireEdit('criar contas');
     const normName = normalizeName(name);
-    const existing = this.allAccounts.find(a => normalizeName(a.name) === normName && a.is_active) || 
+    const existing = this.allAccounts.find(a => normalizeName(a.name) === normName && a.is_active) ||
                      this.accounts.find(a => normalizeName(a.name) === normName && a.is_active);
     if (existing) {
       throw new Error(`Uma conta ativa com o nome "${name}" já existe.`);
     }
 
-    const account = new Account({ name, initial_balance, created_by_user: this.currentUserEmail, allowed_emails });
+    const account = new Account({
+      name,
+      initial_balance,
+      created_by_user: this.currentUserEmail,
+      allowed_emails
+    });
     account.validate();
     this.accounts.push(account);
     return account;
   }
 
   deleteAccount(id) {
+    this._requireEdit('excluir contas');
     const account = this.accounts.find(a => a.id === id);
     if (!account) throw new Error("Conta não encontrada.");
-    
-    // Check if there are active transactions associated
-    const activeTxs = this.getActiveTransactions().filter(t => t.account_id === id);
-    if (activeTxs.length > 0) {
+
+    // Check active transactions across full database (including hidden/unfiltered)
+    const activeTxsVisible = this.getActiveTransactions().filter(t => t.account_id === id);
+    const activeTxsAll = this._getEffectiveTransactionsFrom(this.allTransactions).filter(t => t.account_id === id);
+    if (activeTxsVisible.length > 0 || activeTxsAll.length > 0) {
       throw new Error("Não é possível excluir uma conta que possui transações ativas associadas.");
+    }
+
+    // Check draft scenario items referencing this account
+    const draftScenarioRefs = this.scenarioItems.filter(i => i.status === 'draft' && i.account_id === id);
+    if (draftScenarioRefs.length > 0) {
+      throw new Error("Não é possível excluir uma conta referenciada por itens em rascunho nos Cenários.");
     }
 
     account.is_active = false;
@@ -345,10 +376,13 @@ class LumenApp {
   // --- Category Management ---
 
   addCategory({ name, type }) {
+    this._requireEdit('criar categorias');
     const normName = normalizeName(name);
-    const existing = this.categories.find(c => normalizeName(c.name) === normName && c.is_active);
+    const existing = this.categories.find(
+      c => normalizeName(c.name) === normName && c.type === type && c.is_active
+    );
     if (existing) {
-      throw new Error(`Uma categoria ativa com o nome "${name}" já existe.`);
+      throw new Error(`Uma categoria ativa com o nome "${name}" e mesmo tipo já existe.`);
     }
 
     const category = new Category({ name, type, created_by_user: this.currentUserEmail });
@@ -358,13 +392,21 @@ class LumenApp {
   }
 
   deleteCategory(id) {
+    this._requireEdit('excluir categorias');
     const category = this.categories.find(c => c.id === id);
     if (!category) throw new Error("Categoria não encontrada.");
 
-    // Check if there are active transactions associated
-    const activeTxs = this.getActiveTransactions().filter(t => t.category_id === id);
-    if (activeTxs.length > 0) {
+    // Check active transactions across full database (including hidden accounts)
+    const activeTxsVisible = this.getActiveTransactions().filter(t => t.category_id === id);
+    const activeTxsAll = this._getEffectiveTransactionsFrom(this.allTransactions).filter(t => t.category_id === id);
+    if (activeTxsVisible.length > 0 || activeTxsAll.length > 0) {
       throw new Error("Não é possível excluir uma categoria que possui transações ativas associadas.");
+    }
+
+    // Check draft scenario items referencing this category
+    const draftScenarioRefs = this.scenarioItems.filter(i => i.status === 'draft' && i.category_id === id);
+    if (draftScenarioRefs.length > 0) {
+      throw new Error("Não é possível excluir uma categoria referenciada por itens em rascunho nos Cenários.");
     }
 
     category.is_active = false;
@@ -372,11 +414,21 @@ class LumenApp {
 
   // --- Transaction Operations (Versioned) ---
 
+  _validateAmountMatchesCategory(amount, category) {
+    if (!category) return;
+    if (category.type === 'income' && amount < 0) {
+      throw new Error(`A categoria "${category.name}" é de Receita e exige valor positivo.`);
+    }
+    if (category.type === 'expense' && amount > 0) {
+      throw new Error(`A categoria "${category.name}" é de Despesa e exige valor negativo.`);
+    }
+  }
+
   /**
    * Adds a new transaction (Version 1).
    */
   addTransaction({ account_id, category_id, description, amount, date, status, member }) {
-    // Validate that account and category exist and are active
+    this._requireEdit('criar lançamentos');
     const acc = this.accounts.find(a => a.id === account_id && a.is_active);
     if (!acc) throw new Error("A conta selecionada é inválida ou inativa.");
 
@@ -397,6 +449,8 @@ class LumenApp {
     });
 
     tx.validate();
+    this._validateAmountMatchesCategory(tx.amount, cat);
+
     this.transactions.push(tx);
     return tx;
   }
@@ -405,29 +459,45 @@ class LumenApp {
    * Updates an existing transaction by creating a new version.
    */
   updateTransaction(id, updatedFields) {
+    this._requireEdit('editar lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação ativa não encontrada para edição.");
     }
 
-    // Validate foreign keys if they are changing
-    if (updatedFields.account_id !== undefined) {
-      const acc = this.accounts.find(a => a.id === updatedFields.account_id && a.is_active);
-      if (!acc) throw new Error("A nova conta selecionada é inválida.");
-    }
-    if (updatedFields.category_id !== undefined) {
-      const cat = this.categories.find(c => c.id === updatedFields.category_id && c.is_active);
-      if (!cat) throw new Error("A nova categoria selecionada é inválida.");
+    const targetAccountId = updatedFields.account_id !== undefined ? updatedFields.account_id : activeTx.account_id;
+    const targetCategoryId = updatedFields.category_id !== undefined ? updatedFields.category_id : activeTx.category_id;
+
+    const accountChanged = updatedFields.account_id !== undefined && updatedFields.account_id !== activeTx.account_id;
+    const categoryChanged = updatedFields.category_id !== undefined && updatedFields.category_id !== activeTx.category_id;
+
+    if (accountChanged) {
+      const acc = this.accounts.find(a => a.id === targetAccountId && a.is_active);
+      if (!acc) throw new Error("A nova conta selecionada é inválida ou inativa.");
     }
 
-    // Create a new version
-    const newVersionTx = activeTx.createNewVersion({ ...updatedFields, created_by_user: this.currentUserEmail });
+    const targetCat = this.categories.find(c => c.id === targetCategoryId);
+    if (categoryChanged) {
+      if (!targetCat || !targetCat.is_active) throw new Error("A nova categoria selecionada é inválida ou inativa.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const newVersionTx = activeTx.createNewVersion({
+      ...updatedFields,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
     newVersionTx.validate();
 
-    // Inactivate the old version and link it
+    const signChanged = Math.sign(newVersionTx.amount) !== Math.sign(activeTx.amount);
+    if (targetCat && (categoryChanged || signChanged)) {
+      this._validateAmountMatchesCategory(newVersionTx.amount, targetCat);
+    }
+
+    // Inactivate old version with timestamp <= newVersionTx.updated_at
     activeTx.is_active = false;
     activeTx.replaced_by_version = newVersionTx.version;
-    activeTx.updated_at = new Date().toISOString();
+    activeTx.updated_at = nowIso;
 
     this.transactions.push(newVersionTx);
     return newVersionTx;
@@ -437,146 +507,183 @@ class LumenApp {
    * Soft-deletes a transaction, creating a deleted version while deactivating the old one.
    */
   deleteTransaction(id) {
+    this._requireEdit('excluir lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação ativa não encontrada para exclusão.");
     }
 
-    // Inactivate old version
-    activeTx.is_active = false;
-    activeTx.replaced_by_version = activeTx.version + 1;
-    activeTx.updated_at = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    const deletedTx = activeTx.createNewVersion({
+      is_deleted: true,
+      is_active: false,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
 
-    // Create deleted version (inactive by default, is_deleted = true)
-    const deletedTx = activeTx.createNewVersion({ is_deleted: true, created_by_user: this.currentUserEmail });
-    deletedTx.is_active = false; // Ensure it doesn't calculate towards balances
-    
+    activeTx.is_active = false;
+    activeTx.replaced_by_version = deletedTx.version;
+    activeTx.updated_at = nowIso;
+
     this.transactions.push(deletedTx);
+    return deletedTx;
   }
 
   /**
-   * Restores a soft-deleted transaction from the trash bin.
+   * Restores the latest soft-deleted version of a transaction from the trash bin.
    */
   restoreTransaction(id) {
-    const deletedTx = this.transactions.find(t => t.id === id && t.is_deleted);
-    if (!deletedTx) {
+    this._requireEdit('restaurar lançamentos');
+    if (this.getActiveTransaction(id)) {
+      throw new Error(`Transação ${id} já possui uma versão ativa.`);
+    }
+
+    // Always pick the highest version of this logical transaction
+    const versions = this.transactions
+      .filter(t => t.id === id)
+      .sort((a, b) => b.version - a.version);
+    const deletedTx = versions[0];
+
+    if (!deletedTx || !deletedTx.is_deleted || deletedTx.replaced_by_version !== null) {
       throw new Error(`Transação ${id} não encontrada na lixeira.`);
     }
 
-    // Set replacement on deleted version
-    deletedTx.replaced_by_version = deletedTx.version + 1;
-    deletedTx.updated_at = new Date().toISOString();
+    const acc = this.accounts.find(a => a.id === deletedTx.account_id && a.is_active);
+    if (!acc) {
+      throw new Error("Não é possível restaurar: a conta associada foi desativada ou não está acessível.");
+    }
+    const cat = this.categories.find(c => c.id === deletedTx.category_id && c.is_active);
+    if (!cat) {
+      throw new Error("Não é possível restaurar: a categoria associada foi desativada.");
+    }
 
-    // Create restored version (active, is_deleted = false)
-    const restoredTx = deletedTx.createNewVersion({ is_deleted: false, created_by_user: this.currentUserEmail });
-    restoredTx.is_active = true;
-    restoredTx.updated_at = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    const restoredTx = deletedTx.createNewVersion({
+      is_deleted: false,
+      is_active: true,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
+
+    deletedTx.replaced_by_version = restoredTx.version;
+    deletedTx.updated_at = nowIso;
 
     this.transactions.push(restoredTx);
     return restoredTx;
   }
 
   /**
-   * Gets all current active (non-deleted, latest version) transactions.
+   * Resolves the single highest-version active, non-deleted record per logical transaction ID.
+   * Prevents double-counting even if corrupted data ever has two rows with is_active=true.
    */
+  _getEffectiveTransactionsFrom(txList) {
+    const latestById = new Map();
+    for (const t of (txList || [])) {
+      if (!t || !t.id) continue;
+      const existing = latestById.get(t.id);
+      if (!existing || t.version > existing.version) {
+        latestById.set(t.id, t);
+      }
+    }
+    const result = [];
+    for (const tx of latestById.values()) {
+      if (tx.is_active && !tx.is_deleted) {
+        result.push(tx);
+      }
+    }
+    return result;
+  }
+
   getActiveTransactions() {
-    return this.transactions.filter(t => t.is_active && !t.is_deleted);
+    return this._getEffectiveTransactionsFrom(this.transactions);
   }
 
-  /**
-   * Gets the active version of a specific logical transaction.
-   */
   getActiveTransaction(id) {
-    return this.transactions.find(t => t.id === id && t.is_active);
+    const versions = this.transactions
+      .filter(t => t.id === id)
+      .sort((a, b) => b.version - a.version);
+    const latest = versions[0];
+    if (latest && latest.is_active && !latest.is_deleted) {
+      return latest;
+    }
+    return undefined;
   }
 
-  /**
-   * Gets the full history tree of a specific transaction ID.
-   */
   getTransactionHistory(id) {
     return this.transactions
       .filter(t => t.id === id)
       .sort((a, b) => a.version - b.version);
   }
 
-  /**
-   * Gets all planned transactions that are overdue (date <= today).
-   */
   getPendingPlannedTransactions(today) {
     return this.getActiveTransactions().filter(t => t.status === 'planned' && t.date <= today);
   }
 
   /**
-   * Finds a likely matching planned transaction for a given CSV row.
-   * Matching criteria: same account, same category, date within +/- 5 days, amount within 20% tolerance, same status 'planned'.
+   * Finds a likely matching planned transaction for a given CSV row (scoped to accessible accounts).
    */
   findMatchingPlannedTransaction(row, alreadyMatchedPlannedIds = []) {
-    const acc = this.allAccounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
-    if (!acc) return null;
+    const acc = this.accounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
+    if (!acc) return undefined;
 
-    const cat = this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
-    if (!cat) return null;
+    const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
+    const cat =
+      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
+      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
+    if (!cat) return undefined;
 
     const rowAmount = Number(row.amount);
     const rowDateStr = row.date;
-    const rowMonth = rowDateStr.substring(0, 7); // 'YYYY-MM'
-    const rowDate = new Date(rowDateStr + 'T00:00:00');
+    const rowMonth = rowDateStr.substring(0, 7);
+
+    const genericStopwords = new Set([
+      'conta', 'fatura', 'cartao', 'pagamento', 'parcela', 'mensal', 'compra',
+      'debito', 'credito', 'transferencia', 'pix', 'valor', 'saldo', 'despesa', 'receita'
+    ]);
 
     return this.getActiveTransactions().find(t => {
       if (t.status !== 'planned') return false;
       if (t.account_id !== acc.id) return false;
       if (t.category_id !== cat.id) return false;
-
-      // Guardrail 2: Batch deduplication - do not match already matched plans
       if (alreadyMatchedPlannedIds.includes(t.id)) return false;
 
-      // Guardrail 1: Strict month/year matching (same calendar month)
-      const tMonth = t.date.substring(0, 7);
-      if (rowMonth !== tMonth) return false;
+      if (rowMonth !== t.date.substring(0, 7)) return false;
 
-      // Check date tolerance: +/- 5 days
-      const tDate = new Date(t.date + 'T00:00:00');
-      const diffTime = Math.abs(rowDate - tDate);
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+      const diffDays = Math.abs(FinancialEngine.daysBetween(rowDateStr, t.date));
       if (diffDays > 5) return false;
 
-      // Check amount: same sign
       const tAmount = Number(t.amount || 0);
       if (Math.sign(tAmount) !== Math.sign(rowAmount)) return false;
 
-      // Check amount tolerance: 20%
       const tolerance = Math.abs(rowAmount) * 0.20;
-      const isWithinTolerance = Math.abs(tAmount - rowAmount) <= tolerance;
-      if (isWithinTolerance) return true;
+      if (Math.abs(tAmount - rowAmount) <= tolerance) return true;
 
-      // Guardrail 3: Description similarity (Fuzzy match) if amount tolerance exceeded
-      const cleanWords = (str) => {
-        return (str || "")
-          .toLowerCase()
-          .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()]/g, "")
+      // Fuzzy description match excluding generic financial stopwords
+      const cleanWords = (str) =>
+        normalizeName(str)
+          .replace(/[^a-z0-9\s]/g, "")
           .split(/\s+/)
-          .filter(word => word.length > 3);
-      };
-      
+          .filter(word => word.length > 3 && !genericStopwords.has(word));
+
       const rowWords = cleanWords(row.description);
       const tWords = cleanWords(t.description);
-      const sharesSignificantWord = rowWords.some(w => tWords.includes(w));
-
-      return sharesSignificantWord;
+      return rowWords.some(w => tWords.includes(w));
     });
   }
 
   findMatchingDuplicateTransaction(row, todayStr, alreadyMatchedDuplicateIds = []) {
-    const acc = this.allAccounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
-    if (!acc) return null;
+    const acc = this.accounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
+    if (!acc) return undefined;
 
-    const cat = this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
-    if (!cat) return null;
+    const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
+    const cat =
+      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
+      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
+    if (!cat) return undefined;
 
-    const rowAmount = Number(row.amount);
+    const rowAmountCents = FinancialEngine.toCents(row.amount);
     const rowDateStr = row.date;
     const rowMonth = rowDateStr.substring(0, 7);
-    const rowDate = new Date(rowDateStr + 'T00:00:00');
     const rowStatus = row.date <= todayStr ? 'confirmed' : 'planned';
 
     return this.getActiveTransactions().find(t => {
@@ -585,30 +692,16 @@ class LumenApp {
       if (t.category_id !== cat.id) return false;
       if (alreadyMatchedDuplicateIds.includes(t.id)) return false;
 
-      // Strict month/year matching
-      const tMonth = t.date.substring(0, 7);
-      if (rowMonth !== tMonth) return false;
+      if (rowMonth !== t.date.substring(0, 7)) return false;
 
-      // Check date tolerance: +/- 3 days
-      const tDate = new Date(t.date + 'T00:00:00');
-      const diffTime = Math.abs(rowDate - tDate);
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+      const diffDays = Math.abs(FinancialEngine.daysBetween(rowDateStr, t.date));
       if (diffDays > 3) return false;
 
-      // Check amount: same exact value (sign included)
-      const tAmount = Number(t.amount || 0);
-      if (tAmount !== rowAmount) return false;
+      if (FinancialEngine.toCents(t.amount) !== rowAmountCents) return false;
 
-      // Check description similarity (exact match or one contains the other)
-      const cleanDesc = (str) => (str || "").toLowerCase().trim().replace(/\s+/g, " ");
-      const rowDesc = cleanDesc(row.description);
-      const tDesc = cleanDesc(t.description);
-      
-      if (rowDesc === tDesc || rowDesc.includes(tDesc) || tDesc.includes(rowDesc)) {
-        return true;
-      }
-
-      return false;
+      const rowDesc = normalizeName(row.description);
+      const tDesc = normalizeName(t.description);
+      return rowDesc === tDesc || rowDesc.includes(tDesc) || tDesc.includes(rowDesc);
     });
   }
 
@@ -616,6 +709,7 @@ class LumenApp {
    * Reconciles a planned transaction by updating it to confirmed and setting final values.
    */
   reconcileTransaction(id, { amount, date, description, status, import_batch_id }) {
+    this._requireEdit('conciliar lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação planejada ativa não encontrada para conciliação.");
@@ -624,24 +718,24 @@ class LumenApp {
       throw new Error("Apenas transações com status 'Planejado' podem ser reconciliadas.");
     }
 
+    const nowIso = new Date().toISOString();
     const updatedFields = {
       status: status || 'confirmed',
       amount: amount !== undefined ? amount : activeTx.amount,
       date: date !== undefined ? date : activeTx.date,
       description: description !== undefined ? description : activeTx.description,
       import_batch_id: import_batch_id !== undefined ? import_batch_id : activeTx.import_batch_id,
+      updated_at: nowIso,
       created_by_user: this.currentUserEmail
     };
 
-    // Create a new version
     const newVersionTx = activeTx.createNewVersion(updatedFields);
     newVersionTx.validate();
 
-    // Inactivate old version
+    // Inactivate old version without overwriting original created_by_user
     activeTx.is_active = false;
     activeTx.replaced_by_version = newVersionTx.version;
-    activeTx.updated_at = new Date().toISOString();
-    activeTx.created_by_user = this.currentUserEmail;
+    activeTx.updated_at = nowIso;
 
     this.transactions.push(newVersionTx);
     return newVersionTx;
@@ -650,94 +744,155 @@ class LumenApp {
   // --- CSV Batch Import and Rollback ---
 
   /**
-   * Imports a CSV batch, automatically mapping, reconciling, and creating accounts/categories.
+   * Atomically imports a CSV batch: validates all rows before mutating in-memory collections.
    */
   async importTransactions(csvText, filename, todayStr, reconciliations = {}, ignoredRowNums = []) {
+    this._requireEdit('importar extratos CSV');
+
     const parsed = CsvParser.parse(csvText);
     if (parsed.errors.length > 0) {
       return { success: false, errors: parsed.errors };
     }
 
-    // Guardrail: Evitar importação duplicada do mesmo arquivo ativo
-    const duplicateBatch = this.batches.find(b => b.filename.toLowerCase() === filename.toLowerCase() && b.status === 'active');
+    const duplicateBatch = this.batches.find(
+      b => b.filename.toLowerCase() === filename.toLowerCase() && b.status === 'active'
+    );
     if (duplicateBatch) {
-      return { success: false, errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba de auditoria.`] };
+      return {
+        success: false,
+        errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba de auditoria.`]
+      };
     }
 
-    const importedTxs = parsed.transactions;
-    const batchId = `batch-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+    const rowsToProcess = parsed.transactions.filter(row => !ignoredRowNums.includes(row.row));
+    if (rowsToProcess.length === 0) {
+      return {
+        success: false,
+        errors: ['Nenhuma linha selecionada para importação.']
+      };
+    }
+
+    // Pre-validate reconciliation targets (no duplicate reconciliation target within the same batch)
+    const usedReconcileTargets = new Set();
+    for (const row of rowsToProcess) {
+      const targetId = reconciliations[row.row];
+      if (targetId) {
+        if (usedReconcileTargets.has(targetId)) {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: a transação planejada selecionada já está sendo conciliada por outra linha deste CSV.`]
+          };
+        }
+        const targetTx = this.getActiveTransaction(targetId);
+        if (!targetTx || targetTx.status !== 'planned') {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: a transação planejada selecionada para conciliação não está mais ativa/planejada.`]
+          };
+        }
+        usedReconcileTargets.add(targetId);
+      }
+    }
+
+    const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const stagedAccounts = [];
+    const stagedCategories = [];
+    const stagedNewTxs = [];
+    const stagedReconciles = [];
     const txIdsInBatch = [];
 
-    // Helper to find or create Account on the fly
-    const getOrCreateAccount = (name) => {
+    const resolveOrStageAccount = (name) => {
       const normName = normalizeName(name);
-      let acc = this.allAccounts.find(a => normalizeName(a.name) === normName && a.is_active);
+      // Scope strictly to accessible accounts (+ newly staged accounts)
+      let acc =
+        this.accounts.find(a => normalizeName(a.name) === normName && a.is_active) ||
+        stagedAccounts.find(a => normalizeName(a.name) === normName && a.is_active);
       if (!acc) {
-        acc = this.accounts.find(a => normalizeName(a.name) === normName && a.is_active);
-      }
-      if (!acc) {
-        acc = this.addAccount({ name, initial_balance: 0 });
+        // Prevent silent collision with a hidden restricted account
+        const hiddenCollision = this.allAccounts.find(a => normalizeName(a.name) === normName && a.is_active);
+        if (hiddenCollision && !this.isAdmin()) {
+          throw new Error(`A conta "${name}" não está acessível para o seu perfil.`);
+        }
+        acc = new Account({
+          name,
+          initial_balance: 0,
+          created_by_user: this.currentUserEmail
+        });
+        acc.validate();
+        stagedAccounts.push(acc);
       }
       return acc.id;
     };
 
-    // Helper to find or create Category on the fly
-    const getOrCreateCategory = (name, amount) => {
+    const resolveOrStageCategory = (name, amount) => {
       const normName = normalizeName(name);
-      let cat = this.categories.find(c => normalizeName(c.name) === normName && c.is_active);
+      const expectedType = amount > 0 ? 'income' : 'expense';
+      let cat =
+        this.categories.find(c => normalizeName(c.name) === normName && c.type === expectedType && c.is_active) ||
+        stagedCategories.find(c => normalizeName(c.name) === normName && c.type === expectedType && c.is_active);
       if (!cat) {
-        const type = amount > 0 ? 'income' : 'expense';
-        cat = this.addCategory({ name, type });
+        cat = new Category({
+          name,
+          type: expectedType,
+          created_by_user: this.currentUserEmail
+        });
+        cat.validate();
+        stagedCategories.push(cat);
       }
       return cat.id;
     };
 
-    // Add each imported transaction
-    importedTxs.forEach(row => {
-      // Skip if explicitly ignored by user (e.g. duplicate check failed and user chose to skip)
-      if (ignoredRowNums.includes(row.row)) {
-        return;
+    // Stage and validate every row BEFORE mutating live arrays
+    try {
+      for (const row of rowsToProcess) {
+        const status = row.date <= todayStr ? 'confirmed' : 'planned';
+        const reconciledTxId = reconciliations[row.row];
+
+        if (reconciledTxId) {
+          stagedReconciles.push({
+            id: reconciledTxId,
+            fields: {
+              amount: row.amount,
+              date: row.date,
+              description: row.description,
+              status,
+              import_batch_id: batchId
+            }
+          });
+          txIdsInBatch.push(reconciledTxId);
+        } else {
+          const account_id = resolveOrStageAccount(row.accountName);
+          const category_id = resolveOrStageCategory(row.categoryName, row.amount);
+          const tx = new Transaction({
+            account_id,
+            category_id,
+            description: row.description,
+            amount: row.amount,
+            date: row.date,
+            status,
+            version: 1,
+            is_active: true,
+            import_batch_id: batchId,
+            member: row.member || 'Casal',
+            created_by_user: this.currentUserEmail
+          });
+          tx.validate();
+          stagedNewTxs.push(tx);
+          txIdsInBatch.push(tx.id);
+        }
       }
+    } catch (err) {
+      return { success: false, errors: [err.message] };
+    }
 
-      const status = row.date <= todayStr ? 'confirmed' : 'planned';
-      const reconciledTxId = reconciliations[row.row];
+    // Commit staged entities atomically
+    this.accounts.push(...stagedAccounts);
+    this.categories.push(...stagedCategories);
+    for (const rec of stagedReconciles) {
+      this.reconcileTransaction(rec.id, rec.fields);
+    }
+    this.transactions.push(...stagedNewTxs);
 
-      if (reconciledTxId) {
-        // Reconcile pre-existing planned transaction instead of duplicating
-        const reconciled = this.reconcileTransaction(reconciledTxId, {
-          amount: row.amount,
-          date: row.date,
-          description: row.description,
-          status,
-          import_batch_id: batchId
-        });
-        txIdsInBatch.push(reconciled.id);
-      } else {
-        // Create new transaction
-        const account_id = getOrCreateAccount(row.accountName);
-        const category_id = getOrCreateCategory(row.categoryName, row.amount);
-
-        const tx = new Transaction({
-          account_id,
-          category_id,
-          description: row.description,
-          amount: row.amount,
-          date: row.date,
-          status,
-          version: 1,
-          is_active: true,
-          import_batch_id: batchId,
-          member: row.member || 'Casal',
-          created_by_user: this.currentUserEmail
-        });
-
-        tx.validate();
-        this.transactions.push(tx);
-        txIdsInBatch.push(tx.id);
-      }
-    });
-
-    // Create the batch record
     const batch = {
       id: batchId,
       filename,
@@ -746,87 +901,91 @@ class LumenApp {
       transaction_ids: txIdsInBatch,
       created_by_user: this.currentUserEmail
     };
-
     this.batches.push(batch);
+
     await this.save();
 
     return {
       success: true,
       batchId,
-      count: importedTxs.length
+      count: txIdsInBatch.length
     };
   }
 
   /**
-   * Rolls back a CSV batch import, soft-deleting new transactions and restoring reconciled ones.
+   * Rolls back a CSV batch import using append-only versioning (no version collisions,
+   * explicit state reload in Supabase mode, and visible-data sync in offline mode).
    */
   async rollbackImportBatch(batchId) {
+    this._requireEdit('reverter lotes de importação');
     const batch = this.batches.find(b => b.id === batchId);
     if (!batch) throw new Error("Lote de importação não encontrado.");
     if (batch.status === 'rolled_back') throw new Error("Este lote de importação já foi revertido.");
 
-    // 1. Se estiver usando o Supabase Cloud, processa a reversão atômica via RPC no banco
-    if (this.storage.isUsingSupabase && this.storage.supabase) {
+    // 1. Supabase Cloud mode: execute atomic RPC and explicitly reload fresh state
+    if (this.storage && this.storage.isUsingSupabase && this.storage.supabase) {
       await this.storage.rollbackImportBatch(batchId, this.currentUserEmail);
-      // O Realtime atualizará o estado local automaticamente após a execução da RPC.
+      await this.init();
       return;
     }
 
-    // 2. Fallback local para modo offline (OneDrive / LocalStorage)
-    batch.transaction_ids.forEach(txId => {
-      // Obtém a versão ativa na base consolidada bruta (allTransactions)
-      const activeTx = this.allTransactions.find(t => t.id === txId && t.is_active);
-      if (activeTx) {
-        const prevVersion = this.allTransactions.find(t => t.id === txId && t.version === activeTx.version - 1);
-        
-        if (prevVersion && prevVersion.import_batch_id !== batchId) {
-          // Reativa a versão planejada anterior
-          activeTx.is_active = false;
-          activeTx.replaced_by_version = null;
-          activeTx.updated_at = new Date().toISOString();
-          activeTx.created_by_user = this.currentUserEmail;
+    // 2. Offline / Local / OneDrive mode (append-only versioning, zero in-place v1 reactivation)
+    const nowIso = new Date().toISOString();
+    const txIdSet = new Set(batch.transaction_ids || []);
+    // Also include any transaction carrying import_batch_id === batchId
+    for (const t of this.allTransactions) {
+      if (t.import_batch_id === batchId) txIdSet.add(t.id);
+    }
 
-          prevVersion.is_active = true;
-          prevVersion.replaced_by_version = null;
-          prevVersion.updated_at = new Date().toISOString();
-          prevVersion.created_by_user = this.currentUserEmail;
-        } else {
-          // Soft-delete criando uma nova versão com is_deleted = true
-          activeTx.is_active = false;
-          activeTx.replaced_by_version = activeTx.version + 1;
-          activeTx.updated_at = new Date().toISOString();
-          activeTx.created_by_user = this.currentUserEmail;
+    for (const txId of txIdSet) {
+      const versions = this.allTransactions
+        .filter(t => t.id === txId)
+        .sort((a, b) => b.version - a.version);
+      const latest = versions[0];
+      if (!latest || latest.is_deleted) continue;
 
-          // Cria a versão deletada
-          const activeTxObj = new Transaction(activeTx);
-          const rollbackTx = activeTxObj.createNewVersion({ is_deleted: true, created_by_user: this.currentUserEmail });
-          rollbackTx.is_active = false; // Inativa
-          
-          this.allTransactions.push({
-            id: rollbackTx.id,
-            version: rollbackTx.version,
-            account_id: rollbackTx.account_id,
-            category_id: rollbackTx.category_id,
-            description: rollbackTx.description,
-            amount: rollbackTx.amount,
-            date: rollbackTx.date,
-            status: rollbackTx.status,
-            is_active: rollbackTx.is_active,
-            is_deleted: rollbackTx.is_deleted,
-            parent_id: rollbackTx.parent_id,
-            import_batch_id: rollbackTx.import_batch_id,
-            replaced_by_version: rollbackTx.replaced_by_version,
-            member: rollbackTx.member,
-            created_at: rollbackTx.created_at,
-            updated_at: rollbackTx.updated_at,
-            created_by_user: rollbackTx.created_by_user
-          });
-        }
+      const nextVersion = latest.version + 1;
+
+      // Find latest version strictly prior to this batch (reconciled planned transaction)
+      const preBatchVersion = versions.find(
+        v => v.version < latest.version && (v.import_batch_id || '') !== batchId
+      );
+
+      // Deactivate latest version
+      latest.is_active = false;
+      latest.replaced_by_version = nextVersion;
+      latest.updated_at = nowIso;
+
+      if (preBatchVersion) {
+        // Append new active version restoring pre-batch planned state (no v1 collision!)
+        this.allTransactions.push({
+          ...preBatchVersion,
+          version: nextVersion,
+          is_active: true,
+          is_deleted: false,
+          replaced_by_version: null,
+          updated_at: nowIso,
+          created_by_user: this.currentUserEmail
+        });
+      } else {
+        // Append new soft-deleted version
+        this.allTransactions.push({
+          ...latest,
+          version: nextVersion,
+          is_active: false,
+          is_deleted: true,
+          replaced_by_version: null,
+          updated_at: nowIso,
+          created_by_user: this.currentUserEmail
+        });
       }
-    });
+    }
 
     batch.status = 'rolled_back';
     batch.created_by_user = this.currentUserEmail;
+
+    // Synchronize this.transactions with updated this.allTransactions BEFORE save()
+    this.filterVisibleData();
     await this.save();
   }
 
@@ -847,29 +1006,34 @@ class LumenApp {
 
   calculateScenarioTotal(scenarioId) {
     const items = this.getScenarioItems(scenarioId);
-    let incomeTotal = 0;
-    let expenseTotal = 0;
+    let incomeCents = 0;
+    let expenseCents = 0;
+    let draftNetCents = 0;
+    let materializedNetCents = 0;
     let draftCount = 0;
     let materializedCount = 0;
 
     items.forEach(item => {
-      if (item.type === 'income') {
-        incomeTotal += item.amount;
-      } else {
-        expenseTotal += item.amount;
-      }
+      const c = FinancialEngine.toCents(item.amount);
+      const signedCents = item.type === 'income' ? c : -c;
+      if (item.type === 'income') incomeCents += c;
+      else expenseCents += c;
+
       if (item.status === 'materialized') {
         materializedCount++;
+        materializedNetCents += signedCents;
       } else {
         draftCount++;
+        draftNetCents += signedCents;
       }
     });
 
-    const netTotal = incomeTotal - expenseTotal;
     return {
-      netTotal,
-      incomeTotal,
-      expenseTotal,
+      netTotal: FinancialEngine.fromCents(incomeCents - expenseCents),
+      incomeTotal: FinancialEngine.fromCents(incomeCents),
+      expenseTotal: FinancialEngine.fromCents(expenseCents),
+      draftNetTotal: FinancialEngine.fromCents(draftNetCents),
+      materializedNetTotal: FinancialEngine.fromCents(materializedNetCents),
       draftCount,
       materializedCount,
       totalItems: items.length
@@ -878,6 +1042,8 @@ class LumenApp {
 
   /**
    * Ponte 1: Justaposição com o caixa projetado operacional (leitura pura).
+   * Soma apenas itens em rascunho ('draft') sobre o caixa real (que já inclui itens promovidos),
+   * eliminando dupla contagem de itens materializados e removendo limite fixo "2026-01-01".
    */
   calculateScenarioJuxtaposition(scenarioId) {
     const scenario = this.getScenarioById(scenarioId);
@@ -888,6 +1054,8 @@ class LumenApp {
       return {
         hasItems: false,
         scenarioNetTotal: 0,
+        draftNetTotal: 0,
+        materializedNetTotal: 0,
         targetDate: null,
         projectedCashOnTargetDate: 0,
         hypotheticalBalance: 0,
@@ -896,15 +1064,11 @@ class LumenApp {
     }
 
     const totals = this.calculateScenarioTotal(scenarioId);
-    
-    // Identificar todas as datas únicas ordenadas cronologicamente
     const uniqueDates = Array.from(new Set(items.map(i => i.date).filter(Boolean))).sort();
-    const targetDate = uniqueDates[uniqueDates.length - 1] || FinancialEngine.formatDate(new Date());
+    const startCalcDate = uniqueDates[0] || FinancialEngine.formatDate(new Date());
+    const targetDate = uniqueDates[uniqueDates.length - 1] || startCalcDate;
 
-    // Alinhamento exato com a aba Calendário: cálculo a partir de 2026-01-01 com transações ativas
     const activeTxs = this.getActiveTransactions();
-    const startCalcDate = "2026-01-01";
-    
     const dailyBalances = FinancialEngine.calculateDailyBalances(
       this.accounts,
       activeTxs,
@@ -912,50 +1076,57 @@ class LumenApp {
       targetDate
     );
 
-    // Constrói a linha do tempo de impacto data a data
-    let cumulativeNet = 0;
+    let cumulativeDraftCents = 0;
     const timeline = uniqueDates.map(date => {
       const dayItems = items.filter(i => i.date === date);
-      const dayIncome = dayItems.filter(i => i.type === 'income').reduce((sum, i) => sum + i.amount, 0);
-      const dayExpense = dayItems.filter(i => i.type === 'expense').reduce((sum, i) => sum + i.amount, 0);
-      const dayNet = dayIncome - dayExpense;
+      const dayDraftItems = dayItems.filter(i => i.status !== 'materialized');
 
-      cumulativeNet += dayNet;
-      const realBalance = dailyBalances[date] ? dailyBalances[date].balance : 0;
-      const hypotheticalBalance = realBalance + cumulativeNet;
+      let dayIncomeCents = 0;
+      let dayExpenseCents = 0;
+      dayDraftItems.forEach(i => {
+        const c = FinancialEngine.toCents(i.amount);
+        if (i.type === 'income') dayIncomeCents += c;
+        else dayExpenseCents += c;
+      });
+
+      const dayNetCents = dayIncomeCents - dayExpenseCents;
+      cumulativeDraftCents += dayNetCents;
+
+      const realBalanceCents = dailyBalances[date] ? FinancialEngine.toCents(dailyBalances[date].balance) : 0;
+      const hypotheticalBalanceCents = realBalanceCents + cumulativeDraftCents;
 
       return {
         date,
         items: dayItems,
-        dayIncome,
-        dayExpense,
-        dayNet,
-        cumulativeNet,
-        realBalance,
-        hypotheticalBalance,
-        isAlert: hypotheticalBalance < 0
+        dayIncome: FinancialEngine.fromCents(dayIncomeCents),
+        dayExpense: FinancialEngine.fromCents(dayExpenseCents),
+        dayNet: FinancialEngine.fromCents(dayNetCents),
+        cumulativeNet: FinancialEngine.fromCents(cumulativeDraftCents),
+        realBalance: FinancialEngine.fromCents(realBalanceCents),
+        hypotheticalBalance: FinancialEngine.fromCents(hypotheticalBalanceCents),
+        isAlert: hypotheticalBalanceCents < 0
       };
     });
 
-    const projectedCashOnTargetDate = dailyBalances[targetDate] ? dailyBalances[targetDate].balance : 0;
-    const hypotheticalBalance = projectedCashOnTargetDate + totals.netTotal;
+    const projectedCashCents = dailyBalances[targetDate] ? FinancialEngine.toCents(dailyBalances[targetDate].balance) : 0;
+    const hypotheticalBalanceCents = projectedCashCents + FinancialEngine.toCents(totals.draftNetTotal);
 
     return {
       hasItems: true,
       scenarioNetTotal: totals.netTotal,
+      draftNetTotal: totals.draftNetTotal,
+      materializedNetTotal: totals.materializedNetTotal,
       incomeTotal: totals.incomeTotal,
       expenseTotal: totals.expenseTotal,
       targetDate,
-      projectedCashOnTargetDate,
-      hypotheticalBalance,
+      projectedCashOnTargetDate: FinancialEngine.fromCents(projectedCashCents),
+      hypotheticalBalance: FinancialEngine.fromCents(hypotheticalBalanceCents),
       timeline
     };
   }
 
   async addScenario({ name, description }) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada: Usuários com perfil 'Leitor' não podem criar cenários.");
-    }
+    this._requireEdit('criar cenários');
     const scenario = new Scenario({
       name,
       description,
@@ -968,9 +1139,7 @@ class LumenApp {
   }
 
   async updateScenario(id, { name, description }) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada: Usuários com perfil 'Leitor' não podem editar cenários.");
-    }
+    this._requireEdit('editar cenários');
     const scenario = this.getScenarioById(id);
     if (!scenario) throw new Error("Cenário não encontrado.");
     if (name !== undefined) scenario.name = name.trim();
@@ -982,9 +1151,7 @@ class LumenApp {
   }
 
   async archiveScenario(id) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada: Usuários com perfil 'Leitor' não podem arquivar cenários.");
-    }
+    this._requireEdit('arquivar cenários');
     const scenario = this.getScenarioById(id);
     if (!scenario) throw new Error("Cenário não encontrado.");
     scenario.archived_at = new Date().toISOString();
@@ -993,9 +1160,20 @@ class LumenApp {
     return scenario;
   }
 
+  async unarchiveScenario(id) {
+    this._requireEdit('desarquivar cenários');
+    const scenario = this.getScenarioById(id);
+    if (!scenario) throw new Error("Cenário não encontrado.");
+    scenario.archived_at = null;
+    scenario.updated_at = new Date().toISOString();
+    await this.save();
+    return scenario;
+  }
+
   async deleteScenario(id) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
+    this._requireEdit('excluir cenários');
+    if (this.storage && typeof this.storage.deleteScenario === 'function') {
+      await this.storage.deleteScenario(id);
     }
     this.scenarios = this.scenarios.filter(s => s.id !== id);
     this.scenarioItems = this.scenarioItems.filter(i => i.scenario_id !== id);
@@ -1003,9 +1181,11 @@ class LumenApp {
   }
 
   async addScenarioItem(itemData) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
-    }
+    this._requireEdit('adicionar itens de cenário');
+    const scenario = this.getScenarioById(itemData.scenario_id);
+    if (!scenario) throw new Error("Cenário associado não encontrado.");
+    if (scenario.archived_at) throw new Error("Não é possível adicionar itens a um cenário arquivado.");
+
     const item = new ScenarioItem({
       ...itemData,
       created_by_user: this.currentUserEmail
@@ -1017,9 +1197,7 @@ class LumenApp {
   }
 
   async updateScenarioItem(id, fields) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
-    }
+    this._requireEdit('editar itens de cenário');
     const item = this.scenarioItems.find(i => i.id === id);
     if (!item) throw new Error("Item do cenário não encontrado.");
 
@@ -1027,38 +1205,45 @@ class LumenApp {
       throw new Error("Itens promovidos (materialized) não podem ter seus valores/datas alterados.");
     }
 
-    if (fields.description !== undefined) item.description = fields.description.trim();
-    if (fields.amount !== undefined) item.amount = Math.abs(Number(fields.amount) || 0);
-    if (fields.type !== undefined) item.type = fields.type;
-    if (fields.date !== undefined) item.date = fields.date;
-    if (fields.category_id !== undefined) item.category_id = fields.category_id;
-    if (fields.account_id !== undefined) item.account_id = fields.account_id;
-    if (fields.member !== undefined) item.member = fields.member;
-    item.updated_at = new Date().toISOString();
-    item.validate();
+    const candidate = new ScenarioItem({
+      ...item,
+      ...(fields.description !== undefined ? { description: fields.description } : {}),
+      ...(fields.amount !== undefined ? { amount: fields.amount } : {}),
+      ...(fields.type !== undefined ? { type: fields.type } : {}),
+      ...(fields.date !== undefined ? { date: fields.date } : {}),
+      ...(fields.category_id !== undefined ? { category_id: fields.category_id } : {}),
+      ...(fields.account_id !== undefined ? { account_id: fields.account_id } : {}),
+      ...(fields.member !== undefined ? { member: fields.member } : {}),
+      updated_at: new Date().toISOString()
+    });
+    candidate.validate();
+
+    Object.assign(item, candidate);
     await this.save();
     return item;
   }
 
   async deleteScenarioItem(id) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
+    this._requireEdit('excluir itens de cenário');
+    if (this.storage && typeof this.storage.deleteScenarioItem === 'function') {
+      await this.storage.deleteScenarioItem(id);
     }
     this.scenarioItems = this.scenarioItems.filter(i => i.id !== id);
     await this.save();
   }
 
   /**
-   * Ponte 2: Promove um único item de cenário para uma transação operacional real.
+   * Validates and builds a promoted operational transaction for a scenario item without mutating state.
    */
-  async promoteScenarioItem(itemId, { account_id, category_id, member, date, amount, description } = {}) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
-    }
-    const item = this.scenarioItems.find(i => i.id === itemId);
+  _prepareScenarioPromotion(item, { account_id, category_id, member, date, amount, description } = {}, todayStr) {
     if (!item) throw new Error("Item de cenário não encontrado.");
     if (item.status === 'materialized') {
-      throw new Error("Este item já foi promovido para o fluxo operacional.");
+      throw new Error(`O item "${item.description}" já foi promovido para o fluxo operacional.`);
+    }
+
+    const scenario = this.getScenarioById(item.scenario_id);
+    if (scenario && scenario.archived_at) {
+      throw new Error("Não é possível promover itens de um cenário arquivado.");
     }
 
     const finalAccountId = account_id || item.account_id;
@@ -1068,14 +1253,25 @@ class LumenApp {
     const finalAmount = amount !== undefined ? Number(amount) : item.amount;
     const finalDescription = description ? description.trim() : item.description;
 
-    if (!finalAccountId) throw new Error("Selecione a Conta operacional para registrar a movimentação.");
-    if (!finalCategoryId) throw new Error("Selecione a Categoria operacional para registrar a movimentação.");
+    if (!finalAccountId) throw new Error(`O item "${item.description}" precisa de uma Conta operacional.`);
+    if (!finalCategoryId) throw new Error(`O item "${item.description}" precisa de uma Categoria operacional.`);
 
-    // Regra §5.3: Status definido pela data
-    const todayStr = FinancialEngine.formatDate(new Date());
-    const txStatus = finalDate >= todayStr ? 'planned' : 'confirmed';
+    const acc = this.accounts.find(a => a.id === finalAccountId && a.is_active);
+    if (!acc) throw new Error(`A conta selecionada para "${item.description}" é inválida ou inativa.`);
 
-    // Sinal do valor na transação operacional (despesas são negativas)
+    const cat = this.categories.find(c => c.id === finalCategoryId && c.is_active);
+    if (!cat) throw new Error(`A categoria selecionada para "${item.description}" é inválida ou inativa.`);
+
+    if (cat.type !== item.type) {
+      throw new Error(`A categoria "${cat.name}" (${cat.type}) é incompatível com o tipo do item "${item.description}" (${item.type}).`);
+    }
+
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+      throw new Error(`O valor para promoção de "${item.description}" deve ser maior que zero.`);
+    }
+
+    // Unified today boundary across all entry points: <= today is 'confirmed', > today is 'planned'
+    const txStatus = finalDate <= todayStr ? 'confirmed' : 'planned';
     const signedAmount = item.type === 'expense' ? -Math.abs(finalAmount) : Math.abs(finalAmount);
 
     const tx = new Transaction({
@@ -1088,111 +1284,60 @@ class LumenApp {
       member: finalMember,
       created_by_user: this.currentUserEmail
     });
-
     tx.validate();
 
-    // 1. Adiciona à lista operacional
-    this.transactions.push(tx);
-    this.allTransactions.push({
-      id: tx.id,
-      version: tx.version,
-      account_id: tx.account_id,
-      category_id: tx.category_id,
-      description: tx.description,
-      amount: tx.amount,
-      date: tx.date,
-      status: tx.status,
-      is_active: tx.is_active,
-      is_deleted: tx.is_deleted,
-      parent_id: tx.parent_id,
-      import_batch_id: tx.import_batch_id,
-      replaced_by_version: tx.replaced_by_version,
-      member: tx.member,
-      created_at: tx.created_at,
-      updated_at: tx.updated_at,
-      created_by_user: tx.created_by_user
-    });
+    return { item, tx };
+  }
 
-    // 2. Marca o item do cenário como materialized e congela snapshot (§7)
+  /**
+   * Ponte 2: Promove um único item de cenário para uma transação operacional real.
+   */
+  async promoteScenarioItem(itemId, overrides = {}) {
+    this._requireEdit('promover itens de cenário');
+    const item = this.scenarioItems.find(i => i.id === itemId);
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const { tx } = this._prepareScenarioPromotion(item, overrides, todayStr);
+
+    const nowIso = new Date().toISOString();
+    this.transactions.push(tx);
+
     item.status = 'materialized';
     item.materialized_transaction_id = tx.id;
     item.valor_orcado = item.amount;
     item.data_orcada = item.date;
-    item.updated_at = new Date().toISOString();
+    item.updated_at = nowIso;
 
     await this.save();
     return { transaction: tx, item };
   }
 
   /**
-   * Promove múltiplos itens de cenário em lote.
+   * Atomically validates and promotes multiple scenario items in batch.
    */
   async promoteScenarioItemsBatch(itemPromotions) {
-    if (!this.canEdit()) {
-      throw new Error("Permissão negada.");
-    }
-    const promotedResults = [];
+    this._requireEdit('promover itens de cenário em lote');
     const todayStr = FinancialEngine.formatDate(new Date());
+    const staged = [];
 
+    // 1. Validate ALL items before mutating any in-memory collection
     for (const promo of itemPromotions) {
-      const { itemId, account_id, category_id, member, date, amount, description } = promo;
-      const item = this.scenarioItems.find(i => i.id === itemId);
+      const item = this.scenarioItems.find(i => i.id === promo.itemId);
       if (!item || item.status === 'materialized') continue;
+      staged.push(this._prepareScenarioPromotion(item, promo, todayStr));
+    }
 
-      const finalAccountId = account_id || item.account_id;
-      const finalCategoryId = category_id || item.category_id;
-      const finalMember = member || item.member || 'Casal';
-      const finalDate = date || item.date;
-      const finalAmount = amount !== undefined ? Number(amount) : item.amount;
-      const finalDescription = description ? description.trim() : item.description;
+    if (staged.length === 0) return [];
 
-      if (!finalAccountId || !finalCategoryId) {
-        throw new Error(`O item "${item.description}" precisa de Conta e Categoria para ser promovido.`);
-      }
-
-      const txStatus = finalDate >= todayStr ? 'planned' : 'confirmed';
-      const signedAmount = item.type === 'expense' ? -Math.abs(finalAmount) : Math.abs(finalAmount);
-
-      const tx = new Transaction({
-        account_id: finalAccountId,
-        category_id: finalCategoryId,
-        description: finalDescription,
-        amount: signedAmount,
-        date: finalDate,
-        status: txStatus,
-        member: finalMember,
-        created_by_user: this.currentUserEmail
-      });
-
-      tx.validate();
-
+    // 2. Commit all validated items together
+    const nowIso = new Date().toISOString();
+    const promotedResults = [];
+    for (const { item, tx } of staged) {
       this.transactions.push(tx);
-      this.allTransactions.push({
-        id: tx.id,
-        version: tx.version,
-        account_id: tx.account_id,
-        category_id: tx.category_id,
-        description: tx.description,
-        amount: tx.amount,
-        date: tx.date,
-        status: tx.status,
-        is_active: tx.is_active,
-        is_deleted: tx.is_deleted,
-        parent_id: tx.parent_id,
-        import_batch_id: tx.import_batch_id,
-        replaced_by_version: tx.replaced_by_version,
-        member: tx.member,
-        created_at: tx.created_at,
-        updated_at: tx.updated_at,
-        created_by_user: tx.created_by_user
-      });
-
       item.status = 'materialized';
       item.materialized_transaction_id = tx.id;
       item.valor_orcado = item.amount;
       item.data_orcada = item.date;
-      item.updated_at = new Date().toISOString();
-
+      item.updated_at = nowIso;
       promotedResults.push({ transaction: tx, item });
     }
 

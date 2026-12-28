@@ -13,7 +13,7 @@ class PanelPage {
     const formattedMargin = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(kpis.decisionMargin));
     const formattedToday = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.cashToday);
     const formattedFuture = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.cashFuture);
-    const formattedLowest = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(kpis.lowestBalance));
+    const formattedLowest = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.lowestBalance);
     
     // 3. Render Decision Banner
     let decisionHtml = '';
@@ -95,12 +95,12 @@ class PanelPage {
         txsHtml += `
           <div class="tx-row-item">
             <div class="tx-item-info">
-              <div class="tx-item-desc">${t.description}</div>
+              <div class="tx-item-desc">${escapeHtml(t.description)}</div>
               <div class="tx-item-meta">
                 <span>${formattedDate}</span>
-                <span class="account-tag">${acc.name}</span>
+                <span class="account-tag">${escapeHtml(acc.name)}</span>
                 <span>•</span>
-                <span>${cat.name}</span>
+                <span>${escapeHtml(cat.name)}</span>
                 <span class="badge badge-${t.status}">${t.status === 'confirmed' ? 'Realizado' : 'Previsto'}</span>
               </div>
             </div>
@@ -116,15 +116,15 @@ class PanelPage {
     // 5. Render Accounts Summary
     let accountsHtml = `<div class="acc-list">`;
     app.accounts.filter(a => a.is_active).forEach(acc => {
-      // Calculate current balance of this account up to today
       const accTxs = activeTxs.filter(t => t.account_id === acc.id && t.date <= today);
-      const accChange = accTxs.reduce((sum, t) => sum + t.amount, 0);
-      const accBalance = acc.initial_balance + accChange;
+      const accCents = FinancialEngine.toCents(acc.initial_balance) +
+        accTxs.reduce((sum, t) => sum + FinancialEngine.toCents(t.amount), 0);
+      const accBalance = FinancialEngine.fromCents(accCents);
       const formattedAccBal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(accBalance);
       
       accountsHtml += `
         <div class="acc-row-item">
-          <span class="acc-name">${acc.name}</span>
+          <span class="acc-name">${escapeHtml(acc.name)}</span>
           <span class="acc-val ${accBalance >= 0 ? '' : 'amount-out'}">${formattedAccBal}</span>
         </div>
       `;
@@ -171,14 +171,18 @@ class PanelPage {
       `;
     }
 
-    // Calculate Monthly Closing Chart (May to September 2026)
-    const chartMonths = [
-      { key: '2026-05', label: 'Mai/26' },
-      { key: '2026-06', label: 'Jun/26' },
-      { key: '2026-07', label: 'Jul/26' },
-      { key: '2026-08', label: 'Ago/26' },
-      { key: '2026-09', label: 'Set/26' }
-    ];
+    // Dynamic 5-month rolling Monthly Closing Chart centered on current month (month - 2 .. month + 2)
+    const monthAbbr = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+    const [curYear, curMonth] = today.split('-').map(Number);
+    const chartMonths = [];
+    for (let offset = -2; offset <= 2; offset++) {
+      const d = new Date(Date.UTC(curYear, (curMonth - 1) + offset, 1));
+      const y = d.getUTCFullYear();
+      const mIdx = d.getUTCMonth();
+      const key = `${y}-${String(mIdx + 1).padStart(2, '0')}`;
+      const label = `${monthAbbr[mIdx]}/${String(y).slice(-2)}`;
+      chartMonths.push({ key, label });
+    }
 
     const monthlyData = chartMonths.map(m => {
       let income = 0;
@@ -327,12 +331,13 @@ class PanelPage {
         const percent = totalMonthExpense > 0 ? Math.round((c.val / totalMonthExpense) * 100) : 0;
         const fmtVal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(c.val);
 
-        // Fetch transactions for tooltip detail
+        // Fetch transactions for tooltip detail (handles 'Sem Categoria' properly)
         const catTxs = activeTxs.filter(t => {
           if (!t.date.startsWith(currentMonthKey)) return false;
           if (t.amount >= 0) return false;
           const cat = app.categories.find(c_ => c_.id === t.category_id);
-          return cat && cat.name === c.name;
+          const resolvedName = cat ? cat.name : 'Sem Categoria';
+          return resolvedName === c.name;
         });
         catTxs.sort((a, b) => b.date.localeCompare(a.date));
 
@@ -349,10 +354,11 @@ class PanelPage {
               ${catTxs.map(tx => {
                 const fmtTxVal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(tx.amount));
                 const fmtTxDate = tx.date.split('-').reverse().slice(0, 2).join('/');
+                const safeDesc = escapeHtml(tx.description);
                 return `
                   <tr style="border-bottom:1px dashed rgba(255,255,255,0.05);">
                     <td style="padding:4px 2px; white-space:nowrap; color:var(--text-muted);">${fmtTxDate}</td>
-                    <td style="padding:4px 2px; max-width:130px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${tx.description}">${tx.description}</td>
+                    <td style="padding:4px 2px; max-width:130px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${safeDesc}">${safeDesc}</td>
                     <td style="padding:4px 2px; text-align:right; font-family:'Inter'; font-weight:600;">${fmtTxVal}</td>
                   </tr>
                 `;
@@ -361,10 +367,11 @@ class PanelPage {
           </table>
         `;
 
+        const safeCatName = escapeHtml(c.name);
         categoryBreakdownHtml += `
           <div class="category-distribution-item">
             <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px; font-weight:500; padding: 0 4px;">
-              <span style="color:var(--text-main); font-weight:600;">${c.name}</span>
+              <span style="color:var(--text-main); font-weight:600;">${safeCatName}</span>
               <span style="color:var(--text-secondary);">${fmtVal} <span style="color:var(--text-muted); font-size:10px;">(${percent}%)</span></span>
             </div>
             <div style="width:calc(100% - 8px); margin: 0 4px; height:6px; background-color:var(--border-color); border-radius:3px; overflow:hidden;">
@@ -373,7 +380,7 @@ class PanelPage {
 
             <!-- Tooltip table -->
             <div class="category-tooltip">
-              <div style="font-weight:700; font-size:11px; color:var(--accent-secondary); margin-bottom:6px; text-transform:uppercase;">${c.name} - Detalhamento</div>
+              <div style="font-weight:700; font-size:11px; color:var(--accent-secondary); margin-bottom:6px; text-transform:uppercase;">${safeCatName} - Detalhamento</div>
               ${tooltipTableHtml}
             </div>
           </div>

@@ -1,86 +1,209 @@
 /**
  * FinancialEngine.js
- * 
+ *
  * Central domain engine for calculations. Does not interact with UI or DB.
- * Pure mathematical functions for cash flow projection and financial decision support.
+ * Pure mathematical functions using integer centavos and UTC calendar arithmetic
+ * to eliminate IEEE-754 drift and timezone/DST off-by-one bugs.
  */
 
 class FinancialEngine {
+  static toCents(value) {
+    const num = Number(value || 0);
+    if (!Number.isFinite(num)) return 0;
+    return Math.round(num * 100);
+  }
+
+  static fromCents(cents) {
+    const val = Math.round(cents) / 100;
+    return Object.is(val, -0) ? 0 : val;
+  }
+
   /**
-   * Helper to format date as YYYY-MM-DD
+   * Strict ISO calendar date validator (YYYY-MM-DD, rejects impossible dates like 2026-02-29).
+   */
+  static isValidISODate(dateStr) {
+    if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return false;
+    }
+    const [y, m, d] = dateStr.split('-').map(Number);
+    if (y < 1970 || y > 2150 || m < 1 || m > 12 || d < 1 || d > 31) {
+      return false;
+    }
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  /**
+   * Parses a valid YYYY-MM-DD string to UTC midnight timestamp (ms).
+   */
+  static parseISODateUTC(dateStr) {
+    if (!this.isValidISODate(dateStr)) return NaN;
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return Date.UTC(y, m - 1, d);
+  }
+
+  /**
+   * Formats a Date object or YYYY-MM-DD string as YYYY-MM-DD without UTC-to-local shift.
    */
   static formatDate(date) {
+    if (typeof date === 'string') {
+      const trimmed = date.trim();
+      if (this.isValidISODate(trimmed)) {
+        return trimmed;
+      }
+      const parsed = new Date(trimmed);
+      if (isNaN(parsed.getTime())) {
+        throw new Error(`Data inválida para formatação: "${date}"`);
+      }
+      const year = parsed.getFullYear();
+      const month = String(parsed.getMonth() + 1).padStart(2, '0');
+      const day = String(parsed.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    }
+
+    if (date instanceof Date) {
+      if (isNaN(date.getTime())) {
+        throw new Error('Objeto Date inválido para formatação.');
+      }
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      return `${year}-${month}-${day}`;
+    }
+
     const d = new Date(date);
+    if (isNaN(d.getTime())) {
+      throw new Error(`Data inválida para formatação: "${date}"`);
+    }
+    const year = d.getFullYear();
     const month = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
-    const year = d.getFullYear();
     return `${year}-${month}-${day}`;
   }
 
   /**
-   * Generates a list of date strings YYYY-MM-DD between two dates inclusive.
+   * Exact calendar day difference between two YYYY-MM-DD strings (DST-safe via UTC).
+   */
+  static daysBetween(startDateStr, endDateStr) {
+    const startMs = this.parseISODateUTC(startDateStr);
+    const endMs = this.parseISODateUTC(endDateStr);
+    if (isNaN(startMs) || isNaN(endMs)) return 0;
+    return Math.round((endMs - startMs) / 86400000);
+  }
+
+  /**
+   * Generates a list of date strings YYYY-MM-DD between two dates inclusive (UTC-safe, bounded).
    */
   static getDaysRange(startDateStr, endDateStr) {
-    const start = new Date(startDateStr + 'T12:00:00'); // Use mid-day to avoid timezone shifting
-    const end = new Date(endDateStr + 'T12:00:00');
+    const startMs = this.parseISODateUTC(startDateStr);
+    const endMs = this.parseISODateUTC(endDateStr);
+    if (isNaN(startMs) || isNaN(endMs) || startMs > endMs) {
+      return [];
+    }
+
+    const totalDays = Math.round((endMs - startMs) / 86400000) + 1;
+    const MAX_DAYS = 55000; // ~150 years safety cap against malformed dates
+    if (totalDays > MAX_DAYS) {
+      throw new Error(`Intervalo de datas excessivo (${totalDays} dias). Verifique as datas cadastradas.`);
+    }
+
     const days = [];
-    
-    let current = new Date(start);
-    while (current <= end) {
-      days.push(this.formatDate(current));
-      current.setDate(current.getDate() + 1);
+    for (let i = 0; i < totalDays; i++) {
+      const dt = new Date(startMs + i * 86400000);
+      const y = dt.getUTCFullYear();
+      const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(dt.getUTCDate()).padStart(2, '0');
+      days.push(`${y}-${m}-${d}`);
     }
     return days;
   }
 
   /**
-   * Projects daily balances and totals for a range of dates.
-   * 
-   * @param {Array} accounts Active accounts
-   * @param {Array} transactions Active, non-deleted transaction versions
+   * Helper to add N calendar days to a YYYY-MM-DD string (DST-safe via UTC).
+   */
+  static addDays(dateStr, days) {
+    const baseMs = this.parseISODateUTC(dateStr);
+    if (isNaN(baseMs)) {
+      throw new Error(`Data inválida em addDays: "${dateStr}"`);
+    }
+    const dt = new Date(baseMs + Number(days) * 86400000);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  /**
+   * Defensively filters transactions to active, non-deleted rows belonging to active accounts.
+   */
+  static filterEffectiveTransactions(accounts, transactions) {
+    const hasAccountsFilter = Array.isArray(accounts);
+    const activeAccounts = hasAccountsFilter ? accounts.filter(acc => acc && acc.is_active !== false) : [];
+    const activeAccountIds = new Set(activeAccounts.map(acc => acc.id));
+
+    return (transactions || []).filter(t => {
+      if (!t || t.is_active === false || t.is_deleted === true) return false;
+      if (hasAccountsFilter && !activeAccountIds.has(t.account_id)) return false;
+      return true;
+    });
+  }
+
+  /**
+   * Projects daily balances and totals for a range of dates using integer centavos arithmetic.
+   *
+   * @param {Array} accounts Accounts list
+   * @param {Array} transactions Transactions list (defensively filtered)
    * @param {string} startDateStr YYYY-MM-DD
    * @param {string} endDateStr YYYY-MM-DD
-   * @returns {Object} Mapping from 'YYYY-MM-DD' to { income, expense, balance, transactions }
+   * @returns {Object} Mapping from 'YYYY-MM-DD' to { date, income, expense, balance, transactions }
    */
   static calculateDailyBalances(accounts, transactions, startDateStr, endDateStr) {
-    // 1. Calculate base balance of all active accounts
-    const initialAccountsBalance = accounts
-      .filter(acc => acc.is_active)
-      .reduce((sum, acc) => sum + (acc.initial_balance || 0), 0);
+    const activeAccounts = (accounts || []).filter(acc => acc && acc.is_active !== false);
+    const effectiveTxs = this.filterEffectiveTransactions(accounts, transactions);
 
-    // 2. Sum up all transactions prior to startDateStr to get starting balance
-    const priorTransactions = transactions.filter(t => t.date < startDateStr);
-    const priorBalanceChange = priorTransactions.reduce((sum, t) => sum + (t.amount || 0), 0);
-    
-    let runningBalance = initialAccountsBalance + priorBalanceChange;
+    // 1. Base balance of all active accounts in centavos
+    const initialCents = activeAccounts.reduce((sum, acc) => sum + this.toCents(acc.initial_balance), 0);
 
-    // 3. Generate all days in the range
+    // 2. Sum all effective transactions strictly prior to startDateStr
+    const priorCents = effectiveTxs
+      .filter(t => t.date < startDateStr)
+      .reduce((sum, t) => sum + this.toCents(t.amount), 0);
+
+    let runningCents = initialCents + priorCents;
+
+    // 3. Group in-range transactions by date
     const days = this.getDaysRange(startDateStr, endDateStr);
     const dailyBalances = {};
-
-    // Group transactions by date
     const txByDate = {};
-    transactions.forEach(t => {
+
+    effectiveTxs.forEach(t => {
       if (t.date >= startDateStr && t.date <= endDateStr) {
         if (!txByDate[t.date]) txByDate[t.date] = [];
         txByDate[t.date].push(t);
       }
     });
 
-    // Calculate day by day
+    // 4. Calculate day by day in integer centavos
     days.forEach(day => {
       const dayTxs = txByDate[day] || [];
-      const income = dayTxs.filter(t => t.amount > 0).reduce((sum, t) => sum + t.amount, 0);
-      const expense = dayTxs.filter(t => t.amount < 0).reduce((sum, t) => sum + Math.abs(t.amount), 0);
-      
-      const netChange = dayTxs.reduce((sum, t) => sum + t.amount, 0);
-      runningBalance += netChange;
+      let incomeCents = 0;
+      let expenseCents = 0;
+      let netChangeCents = 0;
+
+      dayTxs.forEach(t => {
+        const c = this.toCents(t.amount);
+        netChangeCents += c;
+        if (c > 0) incomeCents += c;
+        else if (c < 0) expenseCents += Math.abs(c);
+      });
+
+      runningCents += netChangeCents;
 
       dailyBalances[day] = {
         date: day,
-        income,
-        expense,
-        balance: runningBalance,
+        income: this.fromCents(incomeCents),
+        expense: this.fromCents(expenseCents),
+        balance: this.fromCents(runningCents),
         transactions: dayTxs
       };
     });
@@ -89,20 +212,14 @@ class FinancialEngine {
   }
 
   /**
-   * Calculates the primary KPIs for the decision panel based on a 30-day projection from today.
-   * 
-   * @param {Object} dailyBalances Pre-calculated daily balances mapping
-   * @param {Array} transactions All active transactions
-   * @param {string} todayStr YYYY-MM-DD
-   * @returns {Object} The calculated KPIs
+   * Calculates primary KPIs for the decision panel based on a 30-day projection from today.
    */
   static calculateKPIs(dailyBalances, transactions, todayStr) {
     const todayData = dailyBalances[todayStr] || { balance: 0 };
-    const cashToday = todayData.balance;
+    const cashToday = this.fromCents(this.toCents(todayData.balance));
 
-    // Projection dates (30 days from today)
     const futureDays = this.getDaysRange(todayStr, this.addDays(todayStr, 30));
-    
+
     let cashFuture = cashToday;
     let lowestBalance = cashToday;
     let lowestBalanceDate = todayStr;
@@ -110,28 +227,24 @@ class FinancialEngine {
     futureDays.forEach(day => {
       const dayData = dailyBalances[day];
       if (dayData) {
-        const bal = dayData.balance;
+        const bal = this.fromCents(this.toCents(dayData.balance));
         if (bal < lowestBalance) {
           lowestBalance = bal;
           lowestBalanceDate = day;
         }
-        cashFuture = bal; // Will end up as the balance on the last day (today + 30)
+        cashFuture = bal;
       }
     });
 
-    // Decision Margin = Lowest Balance Projected in the next 30 days
     const decisionMargin = lowestBalance;
 
-    // Days until next income
     let daysToNextIncome = null;
-    const futureIncomes = transactions
-      .filter(t => t.date > todayStr && t.amount > 0)
+    const futureIncomes = (transactions || [])
+      .filter(t => t && t.is_active !== false && !t.is_deleted && t.date > todayStr && t.amount > 0)
       .sort((a, b) => a.date.localeCompare(b.date));
 
     if (futureIncomes.length > 0) {
-      const nextIncomeDate = futureIncomes[0].date;
-      const diffTime = new Date(nextIncomeDate + 'T12:00:00') - new Date(todayStr + 'T12:00:00');
-      daysToNextIncome = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+      daysToNextIncome = this.daysBetween(todayStr, futureIncomes[0].date);
     }
 
     return {
@@ -145,26 +258,17 @@ class FinancialEngine {
   }
 
   /**
-   * Calculates the visual intensity classification for a day.
-   * 
-   * Intensities:
-   * - 'negative': Balance < 0
-   * - 'critical': Balance is positive but low (e.g. <= R$ 1.500)
-   * - 'warning': Balance is positive but warning level (e.g. <= R$ 4.000)
-   * - 'comfortable': Balance is stable and safe (e.g. > R$ 4.000)
-   * - 'very_comfortable': Balance is very high (e.g. > R$ 10.000)
-   * 
-   * @param {number} balance The balance of that day
-   * @returns {string} The intensity class
+   * Calculates visual intensity classification for a day (centavo-normalized).
    */
   static getIntensity(balance) {
-    if (balance < 0) {
+    const normalized = this.fromCents(this.toCents(balance));
+    if (normalized < 0) {
       return 'negative';
-    } else if (balance <= 1500) {
+    } else if (normalized <= 1500) {
       return 'critical';
-    } else if (balance <= 4000) {
+    } else if (normalized <= 4000) {
       return 'warning';
-    } else if (balance <= 10000) {
+    } else if (normalized <= 10000) {
       return 'comfortable';
     } else {
       return 'very_comfortable';
@@ -172,21 +276,7 @@ class FinancialEngine {
   }
 
   /**
-   * Helper to add N days to a date string
-   */
-  static addDays(dateStr, days) {
-    const d = new Date(dateStr + 'T12:00:00');
-    d.setDate(d.getDate() + days);
-    return this.formatDate(d);
-  }
-
-  /**
-   * Calculates cash flow grouped by fortnights (1st-15th and 16th-end of month) for a given year.
-   * 
-   * @param {Array} accounts Active accounts
-   * @param {Array} transactions Active transactions
-   * @param {number} year The year to calculate (e.g. 2026)
-   * @returns {Array} List of 24 fortnight summary objects for the year
+   * Calculates cash flow grouped by fortnights (1st-15th and 16th-end of month) for any year.
    */
   static calculateFortnightlyBalances(accounts, transactions, year) {
     const monthNames = [
@@ -194,14 +284,16 @@ class FinancialEngine {
       "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
     ];
 
+    const startCalcDate = `${year}-01-01`;
     const endCalcDate = `${year}-12-31`;
-    const dailyBalances = this.calculateDailyBalances(accounts, transactions, "2026-01-01", endCalcDate);
+    const effectiveTxs = this.filterEffectiveTransactions(accounts, transactions);
+    const dailyBalances = this.calculateDailyBalances(accounts, effectiveTxs, startCalcDate, endCalcDate);
 
     const fortnights = [];
 
     for (let m = 0; m < 12; m++) {
       const monthStr = String(m + 1).padStart(2, '0');
-      const lastDay = new Date(year, m + 1, 0).getDate();
+      const lastDay = new Date(Date.UTC(year, m + 1, 0)).getUTCDate();
       const lastDayStr = String(lastDay).padStart(2, '0');
 
       const q1Start = `${year}-${monthStr}-01`;
@@ -214,17 +306,20 @@ class FinancialEngine {
         { qNum: 1, startDate: q1Start, endDate: q1End, label: `1ª Quinzena (01/15)` },
         { qNum: 2, startDate: q2Start, endDate: q2End, label: `2ª Quinzena (16/${lastDayStr})` }
       ].forEach(q => {
-        const qTxs = transactions.filter(t => t.date >= q.startDate && t.date <= q.endDate);
-        
-        let income = 0;
-        let expense = 0;
+        const qTxs = effectiveTxs.filter(t => t.date >= q.startDate && t.date <= q.endDate);
+
+        let incomeCents = 0;
+        let expenseCents = 0;
         qTxs.forEach(t => {
-          if (t.amount > 0) income += t.amount;
-          else expense += Math.abs(t.amount);
+          const c = this.toCents(t.amount);
+          if (c > 0) incomeCents += c;
+          else if (c < 0) expenseCents += Math.abs(c);
         });
 
-        const net = income - expense;
-        const endBalance = dailyBalances[q.endDate]?.balance || 0;
+        const income = this.fromCents(incomeCents);
+        const expense = this.fromCents(expenseCents);
+        const net = this.fromCents(incomeCents - expenseCents);
+        const endBalance = dailyBalances[q.endDate] ? dailyBalances[q.endDate].balance : 0;
 
         const topIncomes = qTxs
           .filter(t => t.amount > 0)
@@ -258,4 +353,8 @@ class FinancialEngine {
 
     return fortnights;
   }
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = FinancialEngine;
 }

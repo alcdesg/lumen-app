@@ -52,9 +52,8 @@ class CalendarPage {
       "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
     ];
 
-    // To ensure the running balance is 100% correct, we calculate from the beginning of time (or 2026-01-01)
-    // up to the last day of the viewed month.
-    const startCalcDate = "2026-01-01";
+    // Start calculation at the first day of the viewed month (FinancialEngine folds all prior txs automatically)
+    const startCalcDate = `${year}-${String(month + 1).padStart(2, '0')}-01`;
     const lastDayOfMonth = new Date(year, month + 1, 0).getDate();
     const endCalcDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}`;
     
@@ -110,7 +109,7 @@ class CalendarPage {
           const typeClass = t.amount > 0 ? 'flow-in' : 'flow-out';
           popoverItemsHtml += `
             <div class="popover-item">
-               <span class="popover-item-desc">${t.description}</span>
+               <span class="popover-item-desc">${escapeHtml(t.description)}</span>
                <span class="popover-item-val ${typeClass}">${typeSign}${amt}</span>
             </div>
           `;
@@ -187,8 +186,9 @@ class CalendarPage {
     const currentMonth = now.getMonth();
 
     // Calculate daily balances for the entire year to get the ending balance of each month
+    const startCalcDate = `${year}-01-01`;
     const endCalcDate = `${year}-12-31`;
-    const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", endCalcDate);
+    const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, startCalcDate, endCalcDate);
 
     for (let m = 0; m < 12; m++) {
       const monthKey = `${year}-${String(m + 1).padStart(2, '0')}`;
@@ -294,9 +294,10 @@ class CalendarPage {
       }
     });
 
-    // Calculate daily balances up to the end of the decade range to extract ending balances of each year
+    // Calculate daily balances across the viewed decade to extract ending balances of each year
+    const startDecadeDate = `${startYear}-01-01`;
     const endDecadeDate = `${endYear}-12-31`;
-    const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", endDecadeDate);
+    const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, startDecadeDate, endDecadeDate);
 
     for (let y = startYear; y <= endYear; y++) {
       const { income, expense } = yearData[y];
@@ -437,9 +438,10 @@ class CalendarPage {
           if (f.topIncomes.length > 0) {
             f.topIncomes.slice(0, 2).forEach(t => {
               const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(t.amount);
+              const safeDesc = escapeHtml(t.description);
               topResourcesHtml += `
-                <div class="fortnight-resource-item flow-in" title="${t.description}: +${val}">
-                  <span class="resource-name">${t.description}</span>
+                <div class="fortnight-resource-item flow-in" title="${safeDesc}: +${val}">
+                  <span class="resource-name">${safeDesc}</span>
                   <span class="resource-val">+${val}</span>
                 </div>
               `;
@@ -449,9 +451,10 @@ class CalendarPage {
           if (f.topExpenses.length > 0) {
             f.topExpenses.slice(0, 2).forEach(t => {
               const val = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(Math.abs(t.amount));
+              const safeDesc = escapeHtml(t.description);
               topResourcesHtml += `
-                <div class="fortnight-resource-item flow-out" title="${t.description}: -${val}">
-                  <span class="resource-name">${t.description}</span>
+                <div class="fortnight-resource-item flow-out" title="${safeDesc}: -${val}">
+                  <span class="resource-name">${safeDesc}</span>
                   <span class="resource-val">-${val}</span>
                 </div>
               `;
@@ -604,9 +607,10 @@ class CalendarPage {
           const amt = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
           const typeClass = t.amount > 0 ? 'flow-in' : 'flow-out';
           const typeSign = t.amount > 0 ? '+' : '-';
+          const safeDesc = escapeHtml(t.description);
           txListHtml += `
             <div style="display:flex; justify-content:space-between; font-size:11px; margin-bottom:4px; color: var(--text-main);">
-              <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;" title="${t.description}">${t.description}</span>
+              <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;" title="${safeDesc}">${safeDesc}</span>
               <span class="${typeClass}" style="font-weight:600;">${typeSign}${amt}</span>
             </div>
           `;
@@ -639,19 +643,23 @@ class CalendarPage {
       `;
     }
 
+    const canEdit = appInstance && appInstance.app ? appInstance.app.canEdit() : false;
+
     modal.innerHTML = `
       <div class="modal-card" style="max-width: 320px; padding: 22px; text-align: center; display: flex; flex-direction: column; gap: 14px; border-radius: var(--border-radius-md); box-shadow: 0 10px 30px rgba(0,0,0,0.6); border: 1px solid var(--border-color); background: var(--bg-card);">
-        <h3 style="margin: 0; font-size: 16px; font-weight: 700; color: var(--text-main);">${titleText}</h3>
+        <h3 style="margin: 0; font-size: 16px; font-weight: 700; color: var(--text-main);">${escapeHtml(titleText)}</h3>
         
         ${summaryHtml}
 
         <p style="font-size: 11px; color: var(--text-secondary); margin: 0 0 2px 0;">O que você deseja fazer neste período?</p>
         <div style="display: flex; flex-direction: column; gap: 10px; width: 100%;">
           ${drillBtnHtml}
-          <button class="btn btn-secondary" id="btn-choice-add" style="width:100%; justify-content:center; border: 1px solid var(--border-color); background: var(--bg-sidebar); color: var(--text-main); font-weight: 600;">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-right:8px;"><path d="M12 5v14M5 12h14"/></svg>
-            Registrar Lançamento
-          </button>
+          ${canEdit ? `
+            <button class="btn btn-secondary" id="btn-choice-add" style="width:100%; justify-content:center; border: 1px solid var(--border-color); background: var(--bg-sidebar); color: var(--text-main); font-weight: 600;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-right:8px;"><path d="M12 5v14M5 12h14"/></svg>
+              Registrar Lançamento
+            </button>
+          ` : ''}
           <button class="btn btn-secondary" id="btn-choice-view" style="width:100%; justify-content:center; border: 1px solid var(--border-color); background: var(--bg-sidebar); color: var(--text-main); font-weight: 600;">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-right:8px;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
             Ver Transações
@@ -676,10 +684,13 @@ class CalendarPage {
       };
     }
 
-    modal.querySelector('#btn-choice-add').onclick = () => {
-      close();
-      appInstance.openQuickAddModal(dateStr);
-    };
+    const addBtn = modal.querySelector('#btn-choice-add');
+    if (addBtn) {
+      addBtn.onclick = () => {
+        close();
+        appInstance.openQuickAddModal(dateStr);
+      };
+    }
 
     modal.querySelector('#btn-choice-view').onclick = () => {
       close();
@@ -858,7 +869,7 @@ class CalendarPage {
             else expense += Math.abs(t.amount);
           });
           
-          const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", endDateStr);
+          const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, startDateStr, endDateStr);
           const balance = dailyBalances[endDateStr]?.balance || 0;
 
           const dayDataSummary = {
@@ -914,7 +925,7 @@ class CalendarPage {
             else expense += Math.abs(t.amount);
           });
           
-          const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, "2026-01-01", dateStr);
+          const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, dateStr, dateStr);
           const balance = dailyBalances[dateStr]?.balance || 0;
 
           const dayDataSummary = {

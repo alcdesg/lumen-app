@@ -87,8 +87,8 @@ class TransactionsPage {
           fieldB = (b.status || '').toLowerCase();
           break;
         case 'amount':
-          fieldA = Math.abs(a.amount || 0);
-          fieldB = Math.abs(b.amount || 0);
+          fieldA = Number(a.amount || 0);
+          fieldB = Number(b.amount || 0);
           break;
         default:
           fieldA = a.date || '';
@@ -106,7 +106,7 @@ class TransactionsPage {
     // 4. Generate filters HTML options
     let accountOptions = '<option value="all">Todas as Contas</option>';
     app.accounts.filter(a => a.is_active).forEach(acc => {
-      accountOptions += `<option value="${acc.id}" ${filters.account === acc.id ? 'selected' : ''}>${acc.name}</option>`;
+      accountOptions += `<option value="${escapeHtml(acc.id)}" ${filters.account === acc.id ? 'selected' : ''}>${escapeHtml(acc.name)}</option>`;
     });
 
     // 5. Render Table rows
@@ -161,11 +161,11 @@ class TransactionsPage {
         }
 
         tableRows += `
-          <tr data-tx-id="${t.id}" style="${filters.showTrash ? 'opacity: 0.85; background: rgba(var(--color-expense-rgb), 0.02);' : ''}">
+          <tr data-tx-id="${escapeHtml(t.id)}" style="${filters.showTrash ? 'opacity: 0.85; background: rgba(var(--color-expense-rgb), 0.02);' : ''}">
             <td style="font-weight: 500;">${formattedDate}</td>
-            <td style="font-weight: 600;">${t.description}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${cat.name}</span></td>
-            <td>${acc.name}</td>
+            <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
+            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
+            <td>${escapeHtml(acc.name)}</td>
             <td>${memberBadge}</td>
             <td><span class="badge badge-${t.status}">${t.status === 'confirmed' ? 'Realizado' : 'Previsto'}</span></td>
             <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
@@ -213,7 +213,7 @@ class TransactionsPage {
           <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
             <div class="search-input-wrapper" style="flex: 1; min-width: 200px;">
               <svg class="search-icon" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-              <input type="text" id="tx-search-input" placeholder="Buscar por descrição..." value="${filters.search}" autocomplete="off">
+              <input type="text" id="tx-search-input" placeholder="Buscar por descrição..." value="${escapeHtml(filters.search)}" autocomplete="off">
             </div>
             
             <div class="filters-row" style="flex-wrap: wrap; gap: 8px;">
@@ -303,7 +303,7 @@ class TransactionsPage {
             
             <div class="form-row">
               <label for="edit-tx-amount">Valor (R$)*</label>
-              <input type="number" id="edit-tx-amount" step="0.01" required autocomplete="off">
+              <input type="number" id="edit-tx-amount" min="0.01" step="0.01" required autocomplete="off">
             </div>
 
             <div class="form-row">
@@ -473,21 +473,25 @@ class TransactionsPage {
     const deleteBtns = document.querySelectorAll(".delete-tx-btn");
     deleteBtns.forEach(btn => {
       btn.addEventListener("click", async (e) => {
+        if (btn.disabled) return;
         const row = e.target.closest("tr");
         const txId = row.getAttribute("data-tx-id");
         const tx = app.getActiveTransaction(txId);
-        
+        if (!tx) return;
+
         if (confirm(`Deseja realmente excluir "${tx.description}"? \nIsso moverá a movimentação para a lixeira.`)) {
+          btn.disabled = true;
           try {
             app.deleteTransaction(txId);
             await app.save();
-            
+
             if (typeof appInstance.updateTasksBadge === 'function') {
               appInstance.updateTasksBadge();
             }
             appInstance.renderActivePage();
           } catch (err) {
             alert(err.message);
+            btn.disabled = false;
           }
         }
       });
@@ -497,30 +501,38 @@ class TransactionsPage {
     const restoreBtns = document.querySelectorAll(".restore-tx-btn");
     restoreBtns.forEach(btn => {
       btn.addEventListener("click", async (e) => {
+        if (btn.disabled) return;
         const row = e.target.closest("tr");
         const txId = row.getAttribute("data-tx-id");
-        // Look for the deleted version in the full database
         const tx = app.transactions.find(t => t.id === txId && t.is_deleted && !t.replaced_by_version);
-        
+
         if (tx) {
           if (confirm(`Deseja restaurar a movimentação "${tx.description}" de R$ ${Math.abs(tx.amount).toFixed(2)} de volta para a lista ativa?`)) {
+            btn.disabled = true;
             try {
               app.restoreTransaction(txId);
               await app.save();
-              
+
               if (typeof appInstance.updateTasksBadge === 'function') {
                 appInstance.updateTasksBadge();
               }
               appInstance.renderActivePage();
             } catch (err) {
               alert(err.message);
+              btn.disabled = false;
             }
           }
         }
       });
     });
 
-    // CSV Exporter logic
+    // CSV Exporter logic (with spreadsheet formula injection neutralization)
+    const sanitizeCsvCell = (val) => {
+      let s = String(val === null || val === undefined ? '' : val);
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+
     const exportBtn = document.getElementById("tx-export-csv-btn");
     if (exportBtn) {
       exportBtn.addEventListener("click", () => {
@@ -530,18 +542,17 @@ class TransactionsPage {
           return;
         }
 
-        // CSV headers (strictly compatible with CsvParser.js column map)
         const headers = ["Data", "Descrição", "Valor", "Categoria", "Conta", "Responsável", "Status"];
         const rows = txsToExport.map(t => {
           const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
           const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
           return [
             t.date,
-            `"${t.description.replace(/"/g, '""')}"`,
+            sanitizeCsvCell(t.description),
             t.amount,
-            `"${cat.name.replace(/"/g, '""')}"`,
-            `"${acc.name.replace(/"/g, '""')}"`,
-            t.member || 'Casal',
+            sanitizeCsvCell(cat.name),
+            sanitizeCsvCell(acc.name),
+            sanitizeCsvCell(t.member || 'Casal'),
             t.status === 'confirmed' ? 'Realizado' : 'Previsto'
           ];
         });
@@ -589,7 +600,7 @@ class TransactionsPage {
         .sort((a, b) => a.name.localeCompare(b.name));
 
       sortedCats.forEach(c => {
-        catOptions += `<option value="${c.id}">${c.name}</option>`;
+        catOptions += `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`;
       });
       catSelect.innerHTML = catOptions;
     };
@@ -639,7 +650,7 @@ class TransactionsPage {
         const accSelect = document.getElementById("edit-tx-account");
         let accOptions = '';
         app.accounts.filter(a => a.is_active).forEach(a => {
-          accOptions += `<option value="${a.id}" ${a.id === tx.account_id ? 'selected' : ''}>${a.name}</option>`;
+          accOptions += `<option value="${escapeHtml(a.id)}" ${a.id === tx.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`;
         });
         accSelect.innerHTML = accOptions;
 
@@ -653,9 +664,18 @@ class TransactionsPage {
         document.getElementById("edit-tx-description").value = tx.description;
         document.getElementById("edit-tx-date").value = tx.date;
         document.getElementById("edit-tx-status").value = tx.status;
-        
-        // Select category
+
+        // Select category (preserve legacy/mismatched category option if absent from filtered list)
         const catSelect = document.getElementById("edit-tx-category");
+        if (tx.category_id && !Array.from(catSelect.options).some(o => o.value === tx.category_id)) {
+          const legacyCat = app.categories.find(c => c.id === tx.category_id);
+          if (legacyCat) {
+            catSelect.insertAdjacentHTML(
+              'beforeend',
+              `<option value="${escapeHtml(legacyCat.id)}">${escapeHtml(legacyCat.name)} (atual)</option>`
+            );
+          }
+        }
         catSelect.value = tx.category_id;
 
         // Select member
@@ -669,18 +689,31 @@ class TransactionsPage {
       });
     });
 
-    const closeEdit = () => editModal.classList.remove("active");
+    const closeEdit = () => {
+      editModal.classList.remove("active");
+      if (typeof appInstance.flushPendingSyncIfIdle === 'function') {
+        appInstance.flushPendingSyncIfIdle();
+      }
+    };
     if (closeEditBtn) {
       closeEditBtn.addEventListener("click", closeEdit);
       cancelEditBtn.addEventListener("click", closeEdit);
     }
 
-    // Submit edit form
+    // Submit edit form (with double-submit guard & positive amount enforcement)
     if (editForm) {
+      let submittingEdit = false;
       editForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (submittingEdit) return;
+
         const txId = document.getElementById("edit-tx-id").value;
-        const amountInput = Number(document.getElementById("edit-tx-amount").value);
+        const rawAmount = Number(document.getElementById("edit-tx-amount").value);
+        if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+          alert("Informe um valor numérico positivo maior que zero.");
+          return;
+        }
+        const amountInput = Math.round(Math.abs(rawAmount) * 100) / 100;
         const description = document.getElementById("edit-tx-description").value;
         const date = document.getElementById("edit-tx-date").value;
         const status = document.getElementById("edit-tx-status").value;
@@ -688,8 +721,10 @@ class TransactionsPage {
         const category_id = document.getElementById("edit-tx-category").value;
         const member = document.getElementById("edit-tx-member").value;
 
-        // Positive if income, negative if expense
         const amount = currentEditType === 'income' ? amountInput : -amountInput;
+        const submitBtn = editForm.querySelector('button[type="submit"]');
+        submittingEdit = true;
+        if (submitBtn) submitBtn.disabled = true;
 
         try {
           app.updateTransaction(txId, {
@@ -703,13 +738,16 @@ class TransactionsPage {
           });
           await app.save();
           closeEdit();
-          
+
           if (typeof appInstance.updateTasksBadge === 'function') {
             appInstance.updateTasksBadge();
           }
-          appInstance.renderActivePage(); // Reload table
+          appInstance.renderActivePage();
         } catch (err) {
           alert(err.message);
+        } finally {
+          submittingEdit = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }

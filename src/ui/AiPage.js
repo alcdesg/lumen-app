@@ -14,8 +14,8 @@ class AiPage {
             
             <h2 style="margin-bottom: 12px; font-size: 24px;">Configurar Lumen IA</h2>
             <p style="font-size: 13px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 24px;">
-              Plugue inteligência artificial diretamente no seu painel para analisar seus gastos, projetar cenários e encontrar oportunidades de economia no YTG. 
-              Seus dados financeiros permanecem 100% locais e nunca são compartilhados com servidores externos.
+              Plugue inteligência artificial diretamente no seu painel para analisar seus gastos, projetar cenários e encontrar oportunidades de economia.
+              Sua chave fica salva apenas neste navegador; ao enviar perguntas, um resumo dos saldos e lançamentos do período é enviado diretamente para a API do Google Gemini.
             </p>
 
             <form id="ai-key-setup-form" style="display: flex; flex-direction: column; gap: 16px; text-align: left;">
@@ -97,7 +97,7 @@ class AiPage {
             </div>
             <div>
               <h3 style="font-size: 16px; margin: 0; border: none; padding: 0;">Lumen IA</h3>
-              <p style="font-size: 11px; color: var(--text-muted); margin: 0;">Online • Análise financeira baseada em Gemini 1.5 Flash</p>
+              <p style="font-size: 11px; color: var(--text-muted); margin: 0;">Online • Análise financeira baseada em Gemini 2.5 Flash</p>
             </div>
           </div>
           
@@ -250,9 +250,16 @@ class AiPage {
       if (loader) loader.remove();
     };
 
+    let isQuerying = false;
+
     const queryGemini = async (userPrompt) => {
+      if (isQuerying) return;
       const apiKey = localStorage.getItem("lumen_gemini_key");
       if (!apiKey) return;
+
+      isQuerying = true;
+      const submitBtn = aiChatForm ? aiChatForm.querySelector('button[type="submit"]') : null;
+      if (submitBtn) submitBtn.disabled = true;
 
       // 1. Read history, append user prompt and save to local storage
       let history = [];
@@ -269,7 +276,7 @@ class AiPage {
 
       try {
         const context = AiPage.constructContext(app);
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
 
         // 2. Prepare payload contents with multi-turn history (excluding static greeting at index 0)
         const activeConversations = history.filter((msg, idx) => !(idx === 0 && msg.role === "model"));
@@ -320,6 +327,9 @@ class AiPage {
       } catch (err) {
         removeLoadingIndicator();
         appendAssistantMessage(`<span style="color:var(--color-expense); font-weight:600;">⚠️ Erro de conexão com a API do Gemini:</span><br>${AiPage.escapeHtml(err.message)}`);
+      } finally {
+        isQuerying = false;
+        if (submitBtn) submitBtn.disabled = false;
       }
     };
 
@@ -348,10 +358,13 @@ class AiPage {
   }
 
   static escapeHtml(text) {
-    return text
+    if (text === null || text === undefined) return '';
+    return String(text)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   static formatMarkdown(text) {
@@ -372,27 +385,47 @@ class AiPage {
   }
 
   static constructContext(app) {
-    const today = new Date().toLocaleDateString('en-CA'); // Baseline today
+    const today = new Date().toLocaleDateString('en-CA');
+    const currentMonth = today.substring(0, 7);
+    const currentYear = today.substring(0, 4);
+    const windowStart = FinancialEngine.addDays(today, -60);
+    const windowEnd = FinancialEngine.addDays(today, 90);
 
-    // Extract active transactions
     const activeTxs = app.getActiveTransactions();
 
-    // Calculate actual balances using active transactions history
-    const balances = {};
-    app.accounts.filter(a => a.is_active).forEach(acc => {
-      const accTxs = activeTxs.filter(t => t.account_id === acc.id && (t.date || "") <= today);
-      const accChange = accTxs.reduce((sum, t) => sum + Number(t.amount || 0), 0);
-      balances[acc.name] = (acc.initial_balance || 0) + accChange;
+    // Split confirmed vs overdue planned balances per active account
+    const accountLines = app.accounts.filter(a => a.is_active).map(acc => {
+      const accTxsUpToToday = activeTxs.filter(t => t.account_id === acc.id && (t.date || "") <= today);
+      const confirmedCents = FinancialEngine.toCents(acc.initial_balance) +
+        accTxsUpToToday.filter(t => t.status === 'confirmed').reduce((s, t) => s + FinancialEngine.toCents(t.amount), 0);
+      const overduePlannedCents = accTxsUpToToday
+        .filter(t => t.status === 'planned')
+        .reduce((s, t) => s + FinancialEngine.toCents(t.amount), 0);
+      const consolidated = FinancialEngine.fromCents(confirmedCents + overduePlannedCents);
+      const confirmed = FinancialEngine.fromCents(confirmedCents);
+      const overdue = FinancialEngine.fromCents(overduePlannedCents);
+      return `- ${acc.name}: Confirmado R$ ${confirmed.toFixed(2)} | Planejado vencido R$ ${overdue.toFixed(2)} | Consolidado R$ ${consolidated.toFixed(2)}`;
     });
 
-    // Sort transactions chronologically (newest first, keep up to 100 for context bounds)
-    const sortedTxs = [...activeTxs].sort((a, b) => {
-      const dateA = a.date || "";
-      const dateB = b.date || "";
-      return dateB.localeCompare(dateA);
+    // Current month category summary
+    const monthCatTotals = {};
+    activeTxs.forEach(t => {
+      if ((t.date || "").startsWith(currentMonth) && t.amount < 0) {
+        const catName = app.categories.find(c => c.id === t.category_id)?.name || 'Sem Categoria';
+        monthCatTotals[catName] = (monthCatTotals[catName] || 0) + Math.abs(FinancialEngine.toCents(t.amount));
+      }
     });
-    
-    const txSummary = sortedTxs.slice(0, 100).map(t => {
+    const monthCatSummary = Object.entries(monthCatTotals)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, cents]) => `- ${name}: R$ ${FinancialEngine.fromCents(cents).toFixed(2)}`);
+
+    // Date-anchored window around today (last 60 days + next 90 days)
+    const windowedTxs = activeTxs
+      .filter(t => t.date >= windowStart && t.date <= windowEnd)
+      .sort((a, b) => (a.date || "").localeCompare(b.date || ""))
+      .slice(0, 120);
+
+    const txSummary = windowedTxs.map(t => {
       const cat = app.categories.find(c => c.id === t.category_id)?.name || 'Sem Categoria';
       const acc = app.accounts.find(a => a.id === t.account_id)?.name || 'Sem Conta';
       const val = Number(t.amount || 0);
@@ -400,21 +433,23 @@ class AiPage {
     });
 
     return `
-Você é o "Lumen IA", um analista e planejador financeiro de elite. Você foi contratado pelo casal Paula e Alcides para ajudá-los na tomada de decisões financeiras.
-Os dados financeiros consolidados de Paula e Alcides hoje (${today}) são:
+Você é o "Lumen IA", um analista e planejador financeiro de elite. Você foi contratado pelo casal ${(app.settings && app.settings.couple_names) || 'Paula & Alcides'} para ajudá-los na tomada de decisões financeiras.
+Data de referência hoje: ${today}.
 
-SALDOS CONSOLIDADOS HOJE:
-${Object.entries(balances).map(([name, bal]) => `- ${name}: R$ ${bal.toFixed(2)}`).join('\n')}
+SALDOS POR CONTA HOJE:
+${accountLines.join('\n') || '- Nenhuma conta cadastrada'}
 
-TRANSAÇÕES MAIS RECENTES (ÚLTIMAS 100 ENTRE PLANEJADOS E REALIZADOS):
-${txSummary.join('\n')}
-${activeTxs.length > 100 ? `(Mais ${activeTxs.length - 100} transações foram omitidas para manter a velocidade do contexto)` : ''}
+RESUMO DE DESPESAS DO MÊS ATUAL (${currentMonth}) POR CATEGORIA:
+${monthCatSummary.join('\n') || '- Sem despesas registradas neste mês'}
+
+LANÇAMENTOS DA JANELA ATUAL (${windowStart} até ${windowEnd} — ${windowedTxs.length} registros):
+${txSummary.join('\n') || '- Nenhum lançamento nesta janela'}
 
 INSTRUÇÕES DO SEU PAPEL:
 1. Responda em português brasileiro de forma direta, clara e acolhedora.
 2. Identifique os maiores ralos financeiros do casal (onde estão os maiores gastos).
 3. Ajude-os a entender se correm riscos de fechar no vermelho nos próximos meses com base nas transações planejadas.
-4. Foque em oportunidades para o "YTG" (Year-to-Go, restante de 2026).
+4. Foque em oportunidades para o "YTG" (restante de ${currentYear}).
 5. Como assessor financeiro, dê dicas construtivas de economia, mas não seja julgador.
     `;
   }

@@ -1,13 +1,13 @@
 /**
  * CsvParser.js
- * 
- * Handles CSV file parsing, normalization, and validation.
+ *
+ * Handles RFC-4180 CSV file parsing, normalization, and strict validation.
  */
 class CsvParser {
   /**
-   * Auto-detects line and column separators and parses CSV text.
-   * Expected columns: Data, Descricao, Valor, Categoria, Conta
-   * 
+   * Auto-detects delimiter (, or ;) and parses CSV text respecting quoted fields.
+   * Expected columns: Data, Descricao, Valor, Categoria, Conta (optional: Responsavel)
+   *
    * @param {string} csvText The raw CSV file contents
    * @returns {Object} { transactions: Array, errors: Array }
    */
@@ -15,29 +15,33 @@ class CsvParser {
     const errors = [];
     const normalizedTransactions = [];
 
-    if (!csvText || !csvText.trim()) {
+    if (!csvText || typeof csvText !== 'string') {
       errors.push("O arquivo CSV está vazio.");
       return { transactions: [], errors };
     }
 
-    // Split rows (handling Windows and Unix line endings)
-    const lines = csvText.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0);
-    if (lines.length < 2) {
+    // Strip UTF-8 BOM if present
+    const cleanedText = csvText.replace(/^\uFEFF/, '');
+    if (!cleanedText.trim()) {
+      errors.push("O arquivo CSV está vazio.");
+      return { transactions: [], errors };
+    }
+
+    // Detect delimiter from first non-empty line (ignoring content inside double quotes)
+    const firstLine = cleanedText.split(/\r?\n/).find(l => l.trim().length > 0) || '';
+    const delimiter = this.detectDelimiter(firstLine);
+
+    // Parse all rows using RFC-4180 state machine
+    const rows = this.parseRows(cleanedText, delimiter);
+    if (rows.length < 2) {
       errors.push("O arquivo deve conter pelo menos o cabeçalho e uma linha de dados.");
       return { transactions: [], errors };
     }
 
-    // Detect delimiter in header (either , or ;)
-    const header = lines[0];
-    let delimiter = ',';
-    if (header.includes(';')) {
-      delimiter = ';';
-    }
+    const columns = rows[0].map(c =>
+      c.replace(/^\uFEFF/, '').trim().toLowerCase()
+    );
 
-    // Split header columns
-    const columns = header.split(delimiter).map(c => c.trim().replace(/^["']|["']$/g, '').toLowerCase());
-    
-    // Column indices mapping
     const colMap = {
       date: columns.findIndex(c => c === 'data' || c === 'date'),
       description: columns.findIndex(c => c === 'descricao' || c === 'descrição' || c === 'description'),
@@ -47,7 +51,6 @@ class CsvParser {
       member: columns.findIndex(c => c === 'responsavel' || c === 'responsável' || c === 'membro' || c === 'member')
     };
 
-    // Validate headers
     const missingHeaders = [];
     if (colMap.date === -1) missingHeaders.push("Data");
     if (colMap.description === -1) missingHeaders.push("Descricao");
@@ -60,85 +63,55 @@ class CsvParser {
       return { transactions: [], errors };
     }
 
-    // Process rows
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i];
-      // Splitting columns with support for quoted strings (which might contain commas/semicolons)
-      const values = this.splitCsvLine(line, delimiter);
-      
+    for (let i = 1; i < rows.length; i++) {
+      const values = rows[i];
       const rowNum = i + 1;
 
-      // Extract raw values
-      const rawDate = values[colMap.date];
-      const rawDesc = values[colMap.description];
-      const rawAmount = values[colMap.amount];
-      const rawCat = values[colMap.category];
-      const rawAcc = values[colMap.account];
-      const rawMember = colMap.member !== -1 ? values[colMap.member] : 'Casal';
+      const rawDate = values[colMap.date] !== undefined ? values[colMap.date] : '';
+      const rawDesc = values[colMap.description] !== undefined ? values[colMap.description] : '';
+      const rawAmount = values[colMap.amount] !== undefined ? values[colMap.amount] : '';
+      const rawCat = values[colMap.category] !== undefined ? values[colMap.category] : '';
+      const rawAcc = values[colMap.account] !== undefined ? values[colMap.account] : '';
+      const rawMember = colMap.member !== -1 && values[colMap.member] !== undefined ? values[colMap.member] : 'Casal';
 
-      // Row level validations
-      if (!rawDate || !rawDesc || !rawAmount || !rawCat || !rawAcc) {
+      if (!rawDate.trim() || !rawDesc.trim() || !rawAmount.trim() || !rawCat.trim() || !rawAcc.trim()) {
         errors.push(`Linha ${rowNum}: Campos vazios ou incompletos.`);
         continue;
       }
 
-      // 1. Normalize Date (DD/MM/YYYY or YYYY-MM-DD to YYYY-MM-DD)
-      let finalDate = null;
-      const cleanDateStr = rawDate.trim();
-      
-      if (/^\d{2}\/\d{2}\/\d{4}$/.test(cleanDateStr)) {
-        const [d, m, y] = cleanDateStr.split('/');
-        finalDate = `${y}-${m}-${d}`;
-      } else if (/^\d{4}-\d{2}-\d{2}$/.test(cleanDateStr)) {
-        finalDate = cleanDateStr;
-      } else {
-        errors.push(`Linha ${rowNum}: Data inválida "${rawDate}". Formatos aceitos: DD/MM/AAAA ou AAAA-MM-DD.`);
+      // 1. Normalize & strictly validate calendar date (D/M/YYYY, DD/MM/YYYY, or YYYY-MM-DD)
+      const finalDate = this.parseDate(rawDate);
+      if (!finalDate) {
+        errors.push(`Linha ${rowNum}: Data inválida ou inexistente "${rawDate}". Formatos aceitos: DD/MM/AAAA ou AAAA-MM-DD.`);
         continue;
       }
 
-      // Validate date object validity
-      const parsedDate = new Date(finalDate + 'T12:00:00');
-      if (isNaN(parsedDate.getTime())) {
-        errors.push(`Linha ${rowNum}: Data inexistente "${rawDate}".`);
-        continue;
-      }
-
-      // 2. Normalize Amount (handles R$ symbol, dot thousands, comma decimals)
-      let finalAmount = null;
-      let cleanAmountStr = rawAmount.trim()
-        .replace(/R\$\s?/, '') // Remove currency symbol
-        .replace(/\s/g, '');   // Remove spaces
-
-      // Detect and convert decimal system (European R$ 1.234,56 to standard 1234.56)
-      if (cleanAmountStr.includes(',') && cleanAmountStr.includes('.')) {
-        // e.g. -1.500,20 -> -1500.20
-        cleanAmountStr = cleanAmountStr.replace(/\./g, '').replace(',', '.');
-      } else if (cleanAmountStr.includes(',')) {
-        // e.g. 350,50 -> 350.50 (or thousands like 1,500? In PT-BR it is decimal)
-        // Check if there is only one comma and no dots: treat comma as decimal dot
-        cleanAmountStr = cleanAmountStr.replace(',', '.');
-      }
-
-      finalAmount = Number(cleanAmountStr);
-      if (isNaN(finalAmount) || finalAmount === 0) {
+      // 2. Normalize & strictly validate currency amount
+      const finalAmount = this.parseAmount(rawAmount);
+      if (finalAmount === null || finalAmount === 0) {
         errors.push(`Linha ${rowNum}: Valor inválido "${rawAmount}". O valor deve ser numérico e diferente de zero.`);
         continue;
       }
 
-      // 3. Trim values
-      const description = rawDesc.trim();
-      const category = rawCat.trim();
-      const account = rawAcc.trim();
+      // 3. Trim & collapse internal whitespace
+      const description = rawDesc.trim().replace(/\s+/g, ' ');
+      const category = rawCat.trim().replace(/\s+/g, ' ');
+      const account = rawAcc.trim().replace(/\s+/g, ' ');
 
-      // 4. Normalize Member (Paula | Alcides | Casal)
+      // 4. Normalize Member (accent-insensitive)
       let finalMember = 'Casal';
-      if (rawMember) {
-        const cleanMember = rawMember.trim();
-        if (cleanMember.toLowerCase() === 'paula') {
+      if (rawMember && rawMember.trim()) {
+        const cleanMember = rawMember
+          .trim()
+          .toLowerCase()
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "");
+
+        if (cleanMember === 'paula') {
           finalMember = 'Paula';
-        } else if (cleanMember.toLowerCase() === 'alcides') {
+        } else if (cleanMember === 'alcides') {
           finalMember = 'Alcides';
-        } else if (cleanMember.toLowerCase() === 'casal' || cleanMember.toLowerCase() === 'compartilhado') {
+        } else if (cleanMember === 'casal' || cleanMember === 'compartilhado') {
           finalMember = 'Casal';
         } else {
           errors.push(`Linha ${rowNum}: Responsável inválido "${rawMember}". Responsáveis aceitos: Paula, Alcides, Casal.`);
@@ -164,25 +137,209 @@ class CsvParser {
   }
 
   /**
-   * Helper to split a CSV line respecting quotes.
+   * Detects CSV delimiter outside double quotes (; vs ,).
    */
-  static splitCsvLine(line, delimiter) {
-    const result = [];
-    let current = '';
+  static detectDelimiter(headerLine) {
+    let semicolons = 0;
+    let commas = 0;
     let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      if (char === '"' || char === "'") {
-        inQuotes = !inQuotes;
-      } else if (char === delimiter && !inQuotes) {
-        result.push(current.trim().replace(/^["']|["']$/g, ''));
-        current = '';
-      } else {
-        current += char;
+    for (let i = 0; i < headerLine.length; i++) {
+      const ch = headerLine[i];
+      if (ch === '"') {
+        if (inQuotes && headerLine[i + 1] === '"') {
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (!inQuotes) {
+        if (ch === ';') semicolons++;
+        else if (ch === ',') commas++;
       }
     }
-    result.push(current.trim().replace(/^["']|["']$/g, ''));
-    return result;
+    return semicolons > 0 && semicolons >= commas ? ';' : ',';
+  }
+
+  /**
+   * Strict calendar date parser: accepts D/M/YYYY, DD/MM/YYYY, or YYYY-MM-DD.
+   * Rejects non-existent calendar dates like 31/02/2026 or 2026-02-29.
+   */
+  static parseDate(rawDate) {
+    const clean = rawDate.trim();
+    let y, m, d;
+
+    const brMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(clean);
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+
+    if (brMatch) {
+      d = Number(brMatch[1]);
+      m = Number(brMatch[2]);
+      y = Number(brMatch[3]);
+    } else if (isoMatch) {
+      y = Number(isoMatch[1]);
+      m = Number(isoMatch[2]);
+      d = Number(isoMatch[3]);
+    } else {
+      return null;
+    }
+
+    if (y < 1970 || y > 2150 || m < 1 || m > 12 || d < 1 || d > 31) {
+      return null;
+    }
+
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      return null;
+    }
+
+    return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  }
+
+  /**
+   * Robust currency/number parser supporting PT-BR and US formats:
+   * - "R$ -1.500,20" -> -1500.2
+   * - "1,500.20" -> 1500.2
+   * - "-1.500" (PT-BR thousands) -> -1500
+   * - "(150,00)" / "150,00-" / "−150,00" -> -150
+   * Rejects NaN, Infinity, malformed strings.
+   */
+  static parseAmount(rawAmount) {
+    let str = String(rawAmount).trim();
+    if (!str) return null;
+
+    // Detect accounting parentheses negative: (150,00)
+    let isNegative = false;
+    if (/^\(.*\)$/.test(str)) {
+      isNegative = true;
+      str = str.slice(1, -1).trim();
+    }
+
+    // Remove currency symbols (R$, r$, $) and all whitespace/NBSP
+    str = str
+      .replace(/r\$/gi, '')
+      .replace(/\$/g, '')
+      .replace(/[\s\u00A0]/g, '')
+      .replace(/\u2212/g, '-'); // Unicode minus
+
+    // Handle trailing minus (e.g. "150,00-")
+    if (str.endsWith('-') && !str.startsWith('-')) {
+      isNegative = true;
+      str = str.slice(0, -1);
+    }
+
+    // Handle leading sign
+    if (str.startsWith('-')) {
+      isNegative = !isNegative;
+      str = str.slice(1);
+    } else if (str.startsWith('+')) {
+      str = str.slice(1);
+    }
+
+    if (!str || !/^[\d.,]+$/.test(str)) {
+      return null;
+    }
+
+    const hasComma = str.includes(',');
+    const hasDot = str.includes('.');
+
+    if (hasComma && hasDot) {
+      // Whichever separator appears last is the decimal separator
+      if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+        // PT-BR: 1.234,56
+        str = str.replace(/\./g, '').replace(',', '.');
+      } else {
+        // US: 1,234.56
+        str = str.replace(/,/g, '');
+      }
+    } else if (hasComma) {
+      // Multiple commas like 1,234,567 -> thousands separator; single comma -> PT-BR decimal
+      const commaCount = (str.match(/,/g) || []).length;
+      if (commaCount > 1 && /^\d{1,3}(,\d{3})+$/.test(str)) {
+        str = str.replace(/,/g, '');
+      } else {
+        str = str.replace(',', '.');
+      }
+    } else if (hasDot) {
+      // PT-BR integer thousands (e.g. 1.500 or 1.250.000)
+      if (/^\d{1,3}(\.\d{3})+$/.test(str)) {
+        str = str.replace(/\./g, '');
+      }
+    }
+
+    const parsed = Number(str);
+    if (!Number.isFinite(parsed)) {
+      return null;
+    }
+
+    const signed = isNegative ? -parsed : parsed;
+    const rounded = Math.round(signed * 100) / 100;
+    return Object.is(rounded, -0) ? 0 : rounded;
+  }
+
+  /**
+   * RFC-4180 CSV tokenizer: supports double quotes only (apostrophes do not toggle quotes),
+   * escaped quotes (""), and multiline quoted fields.
+   */
+  static parseRows(text, delimiter) {
+    const rows = [];
+    let currentRow = [];
+    let currentField = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            currentField += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          currentField += ch;
+        }
+      } else {
+        if (ch === '"' && currentField.trim() === '') {
+          inQuotes = true;
+          currentField = '';
+        } else if (ch === delimiter) {
+          currentRow.push(currentField.trim());
+          currentField = '';
+        } else if (ch === '\r') {
+          if (text[i + 1] === '\n') i++;
+          currentRow.push(currentField.trim());
+          if (currentRow.some(cell => cell.length > 0)) {
+            rows.push(currentRow);
+          }
+          currentRow = [];
+          currentField = '';
+        } else if (ch === '\n') {
+          currentRow.push(currentField.trim());
+          if (currentRow.some(cell => cell.length > 0)) {
+            rows.push(currentRow);
+          }
+          currentRow = [];
+          currentField = '';
+        } else {
+          currentField += ch;
+        }
+      }
+    }
+
+    currentRow.push(currentField.trim());
+    if (currentRow.some(cell => cell.length > 0)) {
+      rows.push(currentRow);
+    }
+
+    return rows;
+  }
+
+  /**
+   * Legacy single-line helper preserved for backwards compatibility with any caller/tests.
+   */
+  static splitCsvLine(line, delimiter) {
+    const parsed = this.parseRows(line, delimiter);
+    return parsed.length > 0 ? parsed[0] : [];
   }
 }

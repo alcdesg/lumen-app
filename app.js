@@ -1,5 +1,19 @@
 // Application Controller - initialized globally via index.html scripts
 
+/**
+ * Global HTML escaping utility to prevent XSS across all template renderers.
+ */
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+window.escapeHtml = escapeHtml;
+
 class ApplicationController {
   constructor() {
     this.storage = new Storage();
@@ -38,6 +52,9 @@ class ApplicationController {
       document.body.classList.remove("light-theme");
     }
     this.syncTimeout = null;
+    this.isSyncing = false;
+    this.pendingSync = false;
+    this.isQuickAddSubmitting = false;
   }
 
   async start() {
@@ -47,8 +64,9 @@ class ApplicationController {
     // 2. Setup setup overlay logic
     await this.initSetupScreen();
 
-    // 3. Update dynamic welcome text
+    // 3. Update dynamic welcome text & header date
     this.updateWelcomeText();
+    this.updateHeaderDate();
 
     // 4. Setup global DOM event listeners
     this.setupGlobalEvents();
@@ -65,9 +83,31 @@ class ApplicationController {
     // 6. Activating Realtime Sync on startup if connected
     this.initializeRealtime();
 
-    // 7. Initial Routing
+    // 7. Catch-up sync when returning online or focusing tab
+    window.addEventListener('online', () => {
+      if (this.storage.isSupabaseConnected()) this.performDatabaseSync(false);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.storage.isSupabaseConnected()) {
+        this.performDatabaseSync(false);
+      }
+    });
+
+    // 8. Initial Routing
     await this.router();
     window.addEventListener('hashchange', async () => await this.router());
+  }
+
+  updateHeaderDate() {
+    const dateEl = document.getElementById('header-date');
+    if (!dateEl) return;
+    const formatted = new Date().toLocaleDateString('pt-BR', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric'
+    });
+    dateEl.textContent = formatted.charAt(0).toUpperCase() + formatted.slice(1);
   }
 
   async initSetupScreen() {
@@ -79,13 +119,13 @@ class ApplicationController {
       setupScreen.classList.remove('active');
       if (warningBar) warningBar.style.display = 'none';
       
-      // Auto-resolve dynamic user profile name based on email
-      const email = localStorage.getItem("lumen_supabase_email") || this.storage.currentUserEmail;
+      // Auto-resolve dynamic user profile name based on verified Supabase session email
+      const email = this.storage.currentUserEmail || localStorage.getItem("lumen_supabase_email");
       if (email) {
         let activeUser = "Casal";
         const emailLower = email.toLowerCase().trim();
         if (emailLower === 'neto_gurgel@hotmail.com' || emailLower === 'alcides@lumen.com.br') activeUser = "Alcides";
-        else if (emailLower.includes('paula')) activeUser = "Paula";
+        else if (emailLower === 'paula@lumen.com.br') activeUser = "Paula";
         sessionStorage.setItem("lumen_active_user", activeUser);
       }
     } else {
@@ -121,22 +161,47 @@ class ApplicationController {
     }
   }
 
-  // Helper to check if user is actively editing a form or typing in an input
+  // Helper to check if user is actively editing a form, modal, or CSV reconciliation preview
   isUserInteracting() {
     // 1. Is any modal overlay active?
     if (document.querySelector('.modal-overlay.active')) return true;
-    
-    // 2. Is any input, select or textarea currently focused?
+
+    // 2. Is user actively reviewing/checking CSV reconciliation rows?
+    if (this.state.currentTab === 'import' && this.state.importState && this.state.importState.status === 'validating') {
+      return true;
+    }
+
+    // 3. Is any input, select or textarea currently focused?
     const activeEl = document.activeElement;
     if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA')) {
       return true;
     }
-    
+
     return false;
   }
 
-  // Unified database synchronization handler with loading states and focus shields
+  flushPendingSyncIfIdle() {
+    if (this.pendingSync && !this.isUserInteracting()) {
+      this.pendingSync = false;
+      this.performDatabaseSync(false);
+    }
+  }
+
+  // Unified database synchronization handler with concurrency lock and focus shield
   async performDatabaseSync(forceRender = false) {
+    // Defer BOTH state replacement and re-render while user is editing a modal/form
+    if (!forceRender && this.isUserInteracting()) {
+      this.pendingSync = true;
+      console.log("Sincronização adiada enquanto o formulário/modal está ativo.");
+      return;
+    }
+
+    if (this.isSyncing) {
+      this.pendingSync = true;
+      return;
+    }
+
+    this.isSyncing = true;
     const syncBtn = document.getElementById('header-sync-btn');
     let icon = null;
     let originalTitle = "";
@@ -152,24 +217,29 @@ class ApplicationController {
       console.log("Iniciando sincronização de dados...");
       await this.app.init();
       this.updateWelcomeText();
+      this.updateHeaderDate();
       this.updateSyncUI();
       this.updateTasksBadge();
-      
-      // Delay re-render if user is currently interacting, unless forced manually
+
       if (forceRender || !this.isUserInteracting()) {
         this.renderActivePage();
       } else {
-        console.log("Sincronização em segundo plano concluída. Atualização visual adiada para preservar o foco e o estado do formulário.");
+        this.pendingSync = true;
       }
     } catch (err) {
       console.error("Falha ao sincronizar banco de dados:", err);
     } finally {
+      this.isSyncing = false;
       if (syncBtn) {
         setTimeout(() => {
           if (icon) icon.classList.remove('spinning');
           syncBtn.removeAttribute('disabled');
           syncBtn.setAttribute('title', originalTitle);
-        }, 600); // 600ms minimum rotation animation
+        }, 600);
+      }
+      if (this.pendingSync && !this.isUserInteracting()) {
+        this.pendingSync = false;
+        this.performDatabaseSync(false);
       }
     }
   }
@@ -277,6 +347,9 @@ class ApplicationController {
     if (pageClass && typeof pageClass.initEvents === 'function') {
       pageClass.initEvents(this.app, this.state, this);
     }
+
+    // Keep sidebar Tasks badge always synchronized with current data
+    this.updateTasksBadge();
   }
 
   /**
@@ -385,18 +458,24 @@ class ApplicationController {
         if (setupScreen) setupScreen.classList.remove('active');
         const warningBar = document.getElementById('demo-warning-bar');
         if (warningBar) warningBar.style.display = 'block';
-        
+
+        // Clear any stale email identity before entering guest demo mode
+        localStorage.removeItem("lumen_supabase_email");
+        this.storage.currentUserEmail = null;
+
         // Popula as sementes de teste sob demanda caso o LocalStorage esteja vazio
         const accountsCached = localStorage.getItem("lumen_accounts");
         if (!accountsCached || accountsCached === "[]") {
           this.storage.populateDemoSeedData();
-          await this.app.init(); // Recarrega os dados em memória
         }
-        
-        // Default to Demo mode with guest role
+        await this.app.init();
+
+        // Enforce guest viewer role and re-filter visible data
         sessionStorage.setItem("lumen_active_user", "Casal");
+        this.app.currentUserEmail = null;
         this.app.userRole = 'viewer';
-        
+        this.app.filterVisibleData();
+
         this.updateWelcomeText();
         this.updateSyncUI();
         this.renderActivePage();
@@ -408,7 +487,7 @@ class ApplicationController {
     if (setupSbForm) {
       setupSbForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        
+
         let url = document.getElementById('setup-sb-url').value.trim();
         let key = document.getElementById('setup-sb-key').value.trim();
         const email = document.getElementById('setup-sb-email').value.trim();
@@ -416,7 +495,6 @@ class ApplicationController {
         const rememberCheckbox = document.getElementById('setup-sb-remember');
         const remember = rememberCheckbox ? rememberCheckbox.checked : false;
 
-        // Fallback to window config injection, saved parameters or default project keys
         if (!url) url = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || localStorage.getItem("lumen_supabase_url") || "https://jmxhhxitjqwjymwwzcvo.supabase.co";
         if (!key) key = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || localStorage.getItem("lumen_supabase_key") || "";
 
@@ -426,9 +504,11 @@ class ApplicationController {
         submitBtn.setAttribute('disabled', 'true');
 
         try {
+          // Snapshot local data BEFORE login/init so migration check has real offline data
+          const localSnapshot = this.storage.loadFromLocalStorage();
+
           // Connect and authenticate
           await this.storage.loginSupabase(url, key, email, pass, remember);
-          localStorage.setItem('lumen_supabase_email', email);
 
           // Initialize app with Supabase cloud data
           await this.app.init();
@@ -436,31 +516,31 @@ class ApplicationController {
           // Ativa escuta em tempo real para o novo usuário
           this.initializeRealtime();
 
-          // Auto-migration check: If Supabase is empty but LocalStorage has data, prompt to migrate
-          if (this.app.accounts.length === 0 && this.app.transactions.length === 0) {
-            const localData = this.storage.loadFromLocalStorage();
-            if (localData.accounts.length > 0 || localData.transactions.length > 0) {
-              if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
-                await this.storage.migrateLocalDataToSupabase();
-                await this.app.init(); // Reload from cloud
-              }
+          // Auto-migration check: Admin-only, checked against unfiltered cloud DB & pre-login snapshot
+          if (
+            this.app.isAdmin() &&
+            this.app.allAccounts.length === 0 &&
+            this.app.allTransactions.length === 0 &&
+            (localSnapshot.accounts.length > 0 || localSnapshot.transactions.length > 0)
+          ) {
+            if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
+              await this.storage.migrateLocalDataToSupabase(localSnapshot, true);
+              await this.app.init();
             }
           }
 
-          // Hide setup screen
           const setupScreen = document.getElementById('setup-screen');
           if (setupScreen) setupScreen.classList.remove('active');
           const warningBar = document.getElementById('demo-warning-bar');
           if (warningBar) warningBar.style.display = 'none';
 
-          // Resolve dynamic user profile name based on email
+          const verifiedEmail = this.storage.currentUserEmail || email;
           let activeUser = "Casal";
-          const emailLower = email.toLowerCase().trim();
+          const emailLower = verifiedEmail.toLowerCase().trim();
           if (emailLower === 'neto_gurgel@hotmail.com' || emailLower === 'alcides@lumen.com.br') activeUser = "Alcides";
-          else if (emailLower.includes('paula')) activeUser = "Paula";
+          else if (emailLower === 'paula@lumen.com.br') activeUser = "Paula";
           sessionStorage.setItem("lumen_active_user", activeUser);
 
-          // Update header & pills
           this.updateWelcomeText();
           this.updateSyncUI();
           this.renderActivePage();
@@ -468,6 +548,7 @@ class ApplicationController {
           alert('Conectado ao Supabase Cloud com sucesso! Seus dados estão sincronizados.');
         } catch (err) {
           alert('Erro de conexão com o Supabase: ' + err.message);
+        } finally {
           submitBtn.textContent = originalText;
           submitBtn.removeAttribute('disabled');
         }
@@ -552,14 +633,33 @@ class ApplicationController {
     const quickAddForm = document.getElementById('quick-add-form');
 
     openQuickAddBtn.addEventListener('click', () => this.openQuickAddModal());
-    closeQuickAddBtn.addEventListener('click', () => quickAddModal.classList.remove('active'));
-    cancelQuickAddBtn.addEventListener('click', () => quickAddModal.classList.remove('active'));
+    const closeQuickAddModal = () => {
+      quickAddModal.classList.remove('active');
+      this.flushPendingSyncIfIdle();
+    };
+    closeQuickAddBtn.addEventListener('click', closeQuickAddModal);
+    cancelQuickAddBtn.addEventListener('click', closeQuickAddModal);
 
-    // Form validation submit
+    // Flush deferred Realtime syncs once inputs blur
+    document.addEventListener('focusout', () => {
+      setTimeout(() => this.flushPendingSyncIfIdle(), 150);
+    });
+
+    // Form validation submit (with double-submit guard & Math.abs sign safety)
     quickAddForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      
-      const amountInput = Number(document.getElementById('tx-amount').value);
+      if (this.isQuickAddSubmitting) return;
+      if (!this.app.canEdit()) {
+        alert("Permissão negada: seu perfil é apenas leitura.");
+        return;
+      }
+
+      const rawAmount = Number(document.getElementById('tx-amount').value);
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        alert("Informe um valor numérico positivo maior que zero.");
+        return;
+      }
+      const amountInput = Math.round(Math.abs(rawAmount) * 100) / 100;
       const description = document.getElementById('tx-description').value;
       const date = document.getElementById('tx-date').value;
       const status = document.getElementById('tx-status').value;
@@ -567,8 +667,15 @@ class ApplicationController {
       const category_id = document.getElementById('tx-category').value;
       const member = document.getElementById('tx-member').value;
 
-      // Positive amount for income, negative for expense
       const amount = this.currentQuickAddType === 'income' ? amountInput : -amountInput;
+      const submitBtn = quickAddForm.querySelector('button[type="submit"]');
+      const originalText = submitBtn ? submitBtn.textContent : '';
+
+      this.isQuickAddSubmitting = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Salvando...';
+      }
 
       try {
         this.app.addTransaction({
@@ -580,12 +687,19 @@ class ApplicationController {
           status,
           member
         });
-        
+
         await this.app.save();
         quickAddModal.classList.remove('active');
-        this.renderActivePage(); // Reload current page
+        this.updateTasksBadge();
+        this.renderActivePage();
       } catch (err) {
         alert(err.message);
+      } finally {
+        this.isQuickAddSubmitting = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalText;
+        }
       }
     });
 
@@ -702,6 +816,11 @@ class ApplicationController {
    * @param {string} dateStr Optional date format YYYY-MM-DD
    */
   openQuickAddModal(dateStr = '') {
+    if (!this.app.canEdit()) {
+      alert("Acesso restrito: seu perfil possui apenas permissão de leitura.");
+      return;
+    }
+
     const quickAddModal = document.getElementById('quick-add-modal');
     const quickAddForm = document.getElementById('quick-add-form');
     
@@ -744,7 +863,7 @@ class ApplicationController {
       .sort((a, b) => a.name.localeCompare(b.name));
 
     sortedAccs.forEach(acc => {
-      accOptions += `<option value="${acc.id}">${acc.name}</option>`;
+      accOptions += `<option value="${escapeHtml(acc.id)}">${escapeHtml(acc.name)}</option>`;
     });
     accSelect.innerHTML = accOptions;
   }
@@ -752,14 +871,14 @@ class ApplicationController {
   populateQuickAddCategories(type) {
     const catSelect = document.getElementById('tx-category');
     if (!catSelect) return;
-    
+
     let catOptions = '';
     const sortedCats = [...this.app.categories]
       .filter(c => c.is_active && c.type === type)
       .sort((a, b) => a.name.localeCompare(b.name));
 
     sortedCats.forEach(c => {
-      catOptions += `<option value="${c.id}">${c.name}</option>`;
+      catOptions += `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`;
     });
     catSelect.innerHTML = catOptions;
   }
@@ -824,7 +943,7 @@ class ApplicationController {
 
         if (onlineUsers.length > 0) {
           presenceEl.style.display = "inline-flex";
-          const names = onlineUsers.map(u => u.name).join(", ");
+          const names = onlineUsers.map(u => escapeHtml(u.name)).join(", ");
           presenceEl.innerHTML = `
             <span style="display: inline-block; width: 6px; height: 6px; background-color: var(--color-income); border-radius: 50%; align-self: center; margin-right: 4px; box-shadow: 0 0 8px var(--color-income);"></span>
             Online: ${names}

@@ -1,22 +1,22 @@
-function normalizeName(str) {
-  if (!str) return "";
-  return str
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ");
-}
-
 class ImportPage {
   static render(app, state) {
-    const today = new Date().toLocaleDateString('en-CA'); // Dynamic local date
+    const today = new Date().toLocaleDateString('en-CA');
+    const canEdit = app.canEdit();
 
     // 1. Check if there is an active preview/validation state
     let mainViewHtml = '';
     const importState = state.importState || { status: 'idle', errors: [], transactions: [], filename: '', fileText: '' };
-    
-    if (importState.status === 'idle') {
+
+    if (!canEdit) {
+      mainViewHtml = `
+        <div class="section-card" style="margin-bottom: 24px;">
+          <h3>Importação de Planilha CSV</h3>
+          <p style="font-size: 13px; color: var(--text-muted); margin-top: 8px;">
+            Modo somente leitura: seu perfil (Leitor) não possui permissão para importar planilhas ou reverter lotes.
+          </p>
+        </div>
+      `;
+    } else if (importState.status === 'idle') {
       mainViewHtml = `
         <div class="dropzone-card" id="csv-dropzone" style="margin-bottom: 24px;">
           <svg class="dropzone-icon" viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
@@ -103,7 +103,7 @@ class ImportPage {
           <div class="errors-box">
             <h4>Inconsistências Encontradas (${importState.errors.length})</h4>
             <ul class="errors-list">
-              ${importState.errors.map(err => `<li>• ${err}</li>`).join('')}
+              ${importState.errors.map(err => `<li>• ${escapeHtml(err)}</li>`).join('')}
             </ul>
           </div>
         `;
@@ -114,19 +114,18 @@ class ImportPage {
           </div>
         `;
 
-        // Track already matched planned and duplicate transactions to avoid duplicate matches in preview
         const alreadyMatched = [];
         const alreadyMatchedDuplicate = [];
 
         importState.transactions.forEach(row => {
-          const accExists = app.allAccounts.some(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
-          const catExists = app.categories.some(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
+          const expectedType = row.amount > 0 ? 'income' : 'expense';
+          const accExists = app.accounts.some(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
+          const catExists = app.categories.some(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active);
           const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(row.amount));
           const amountClass = row.amount > 0 ? 'amount-in' : 'amount-out';
           const sign = row.amount > 0 ? '+' : '-';
           const formattedDate = row.date.split('-').reverse().join('/');
 
-          // Member badge for preview
           let memberBadge = '';
           if (row.member === 'Paula') {
             memberBadge = `<span class="badge" style="background-color:hsla(320, 80%, 60%, 0.15); color:hsl(320, 80%, 75%); border:1px solid hsla(320, 80%, 60%, 0.25);">Paula</span>`;
@@ -136,18 +135,15 @@ class ImportPage {
             memberBadge = `<span class="badge" style="background-color:var(--bg-base); color:var(--text-secondary); border:1px solid var(--border-color);">Casal</span>`;
           }
 
-          // Strict monthly candidates for manual dropdown link
           const rowMonth = row.date.substring(0, 7);
-          const rowAcc = app.allAccounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
+          const rowAcc = app.accounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
           const monthPlannedTxs = app.getActiveTransactions().filter(t => {
             if (t.status !== 'planned') return false;
             if (rowAcc && t.account_id !== rowAcc.id) return false;
             return t.date.substring(0, 7) === rowMonth;
           });
 
-          // Try to find a matching planned transaction in the database
           const matchedPlanned = app.findMatchingPlannedTransaction(row, alreadyMatched);
-          // Try to find a matching duplicate transaction (already imported/created)
           const matchedDuplicate = app.findMatchingDuplicateTransaction(row, today, alreadyMatchedDuplicate);
 
           let actionCell = '';
@@ -156,30 +152,31 @@ class ImportPage {
 
           if (matchedPlanned) {
             alreadyMatched.push(matchedPlanned.id);
-            
+
             const rowAmount = Number(row.amount);
             const tAmount = Number(matchedPlanned.amount || 0);
             const tolerance = Math.abs(rowAmount) * 0.20;
             const isDiscrepant = Math.abs(tAmount - rowAmount) > tolerance;
             const formattedPlannedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(tAmount));
+            const safeMatchedDesc = escapeHtml(matchedPlanned.description);
 
             if (isDiscrepant) {
-              descSubtitle = `<div style="font-size:10px; color:hsl(35, 90%, 60%); margin-top:2px; font-weight:700;">⚠️ Substitui (Valor divergente): ${matchedPlanned.description} (${formattedPlannedAmount})</div>`;
+              descSubtitle = `<div style="font-size:10px; color:hsl(35, 90%, 60%); margin-top:2px; font-weight:700;">⚠️ Substitui (Valor divergente): ${safeMatchedDesc} (${formattedPlannedAmount})</div>`;
             } else {
-              descSubtitle = `<div style="font-size:10px; color:var(--accent-secondary); margin-top:2px; font-weight:normal;">🔗 Substitui: ${matchedPlanned.description} (Previsto)</div>`;
+              descSubtitle = `<div style="font-size:10px; color:var(--accent-secondary); margin-top:2px; font-weight:normal;">🔗 Substitui: ${safeMatchedDesc} (Previsto) — desmarque para importar como novo</div>`;
             }
 
             actionCell = `
               <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
-                <input type="checkbox" class="reconcile-checkbox" data-row-num="${row.row}" data-planned-id="${matchedPlanned.id}" checked style="cursor:pointer; width:16px; height:16px; accent-color:var(--accent-secondary);">
+                <input type="checkbox" class="reconcile-checkbox" data-row-num="${row.row}" data-planned-id="${escapeHtml(matchedPlanned.id)}" checked style="cursor:pointer; width:16px; height:16px; accent-color:var(--accent-secondary);">
                 <span style="font-size:9px; color:var(--accent-secondary); font-weight:600;">Substituir</span>
               </div>
             `;
           } else if (matchedDuplicate) {
             alreadyMatchedDuplicate.push(matchedDuplicate.id);
-            
-            descSubtitle = `<div style="font-size:10px; color:var(--color-expense); margin-top:2px; font-weight:700;">⚠️ Já Importado (Duplicado?): ${matchedDuplicate.description} (${formattedAmount})</div>`;
-            
+
+            descSubtitle = `<div style="font-size:10px; color:var(--color-expense); margin-top:2px; font-weight:700;">⚠️ Já Importado (Duplicado?): ${escapeHtml(matchedDuplicate.description)} (${formattedAmount})</div>`;
+
             actionCell = `
               <div style="display:flex; flex-direction:column; gap:4px; align-items:center;">
                 <input type="checkbox" class="import-row-checkbox" data-row-num="${row.row}" style="cursor:pointer; width:16px; height:16px; accent-color:var(--color-expense);">
@@ -187,7 +184,6 @@ class ImportPage {
               </div>
             `;
           } else if (monthPlannedTxs.length > 0) {
-            // No auto match, but candidates exist for manual link
             const availableCandidates = monthPlannedTxs.filter(c => !alreadyMatched.includes(c.id));
             if (availableCandidates.length > 0) {
               actionCell = `
@@ -198,7 +194,7 @@ class ImportPage {
                     ${availableCandidates.map(c => {
                       const fmtCVal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(Math.abs(c.amount));
                       const cDate = c.date.split('-').reverse().slice(0, 2).join('/');
-                      return `<option value="${c.id}">${c.description} (${cDate} - ${fmtCVal})</option>`;
+                      return `<option value="${escapeHtml(c.id)}">${escapeHtml(c.description)} (${cDate} - ${fmtCVal})</option>`;
                     }).join('')}
                   </select>
                 </div>
@@ -226,17 +222,17 @@ class ImportPage {
               <td>L${row.row}</td>
               <td>${formattedDate}</td>
               <td>
-                <div ${descHtml}>${row.description}</div>
+                <div ${descHtml}>${escapeHtml(row.description)}</div>
                 ${descSubtitle}
               </td>
               <td>
                 <span class="account-tag" style="background-color: var(--bg-base); border: 1px solid var(--border-color);">
-                  ${row.accountName} ${!accExists ? '<span style="color:var(--accent-secondary); font-size:9px; font-weight:700;">(Nova)</span>' : ''}
+                  ${escapeHtml(row.accountName)} ${!accExists ? '<span style="color:var(--accent-secondary); font-size:9px; font-weight:700;">(Nova)</span>' : ''}
                 </span>
               </td>
               <td>
                 <span class="account-tag" style="background-color: var(--bg-base); border: 1px solid var(--border-color);">
-                  ${row.categoryName} ${!catExists ? '<span style="color:var(--accent-primary); font-size:9px; font-weight:700;">(Nova)</span>' : ''}
+                  ${escapeHtml(row.categoryName)} ${!catExists ? '<span style="color:var(--accent-primary); font-size:9px; font-weight:700;">(Nova)</span>' : ''}
                 </span>
               </td>
               <td>${memberBadge}</td>
@@ -251,7 +247,7 @@ class ImportPage {
       mainViewHtml = `
         <div class="validation-card section-card">
           <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-color); padding-bottom:12px;">
-            <h3>Visualização de Lote: ${importState.filename}</h3>
+            <h3>Visualização de Lote: ${escapeHtml(importState.filename)}</h3>
             <span class="badge ${hasErrors ? 'badge-planned' : 'badge-confirmed'}">${importState.transactions.length} transações</span>
           </div>
 
@@ -310,7 +306,9 @@ class ImportPage {
         let actionBtn = '';
         if (b.status === 'active') {
           statusBadge = `<span class="badge badge-confirmed">Importado</span>`;
-          actionBtn = `<button class="btn btn-danger rollback-batch-btn" data-batch-id="${b.id}" style="padding: 4px 8px; font-size:11px;">Reverter</button>`;
+          actionBtn = canEdit
+            ? `<button class="btn btn-danger rollback-batch-btn" data-batch-id="${escapeHtml(b.id)}" style="padding: 4px 8px; font-size:11px;">Reverter</button>`
+            : `<span style="font-size:11px; color:var(--text-muted);">Leitura</span>`;
         } else {
           statusBadge = `<span class="badge badge-planned" style="background-color:rgba(180,50,50,0.15); color:hsl(350, 40%, 65%);">Revertido</span>`;
           actionBtn = `<span style="font-size:11px; color:var(--text-muted);">Já Revertido</span>`;
@@ -319,8 +317,8 @@ class ImportPage {
         historyRows += `
           <tr>
             <td style="font-weight:600;">${formattedDate}</td>
-            <td>${b.filename}</td>
-            <td>${b.transaction_ids.length}</td>
+            <td>${escapeHtml(b.filename)}</td>
+            <td>${(b.transaction_ids || []).length}</td>
             <td>${statusBadge}</td>
             <td style="text-align: right;">${actionBtn}</td>
           </tr>
@@ -436,23 +434,22 @@ class ImportPage {
     }
 
     if (confirmBtn) {
+      let submittingImport = false;
       confirmBtn.addEventListener("click", async () => {
+        if (submittingImport) return;
         const text = state.importState.fileText;
         const filename = state.importState.filename;
-        
-        // Scan the DOM for selected reconciliations and ignored rows
+
         const reconciliations = {};
         const ignoredRowNums = [];
 
-        // Check planned matches
+        // Check planned matches: checked = reconcile, unchecked = import as NEW (not silently dropped!)
         const reconcileCheckboxes = document.querySelectorAll(".reconcile-checkbox");
         reconcileCheckboxes.forEach(cb => {
           const rowNum = Number(cb.getAttribute("data-row-num"));
           if (cb.checked) {
             const plannedId = cb.getAttribute("data-planned-id");
             reconciliations[rowNum] = plannedId;
-          } else {
-            ignoredRowNums.push(rowNum);
           }
         });
 
@@ -472,7 +469,6 @@ class ImportPage {
           const plannedId = sel.value;
           if (plannedId) {
             reconciliations[rowNum] = plannedId;
-            // If linked manually, make sure it is not in the ignored list
             const idx = ignoredRowNums.indexOf(rowNum);
             if (idx > -1) {
               ignoredRowNums.splice(idx, 1);
@@ -480,44 +476,59 @@ class ImportPage {
           }
         });
 
+        submittingImport = true;
+        const originalText = confirmBtn.textContent;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "Importando...";
+
         try {
           const res = await app.importTransactions(text, filename, todayStr, reconciliations, ignoredRowNums);
           if (res.success) {
             alert(`Lote "${filename}" importado com sucesso! ${res.count} transações cadastradas.`);
             state.importState = { status: 'idle', errors: [], transactions: [], filename: '', fileText: '' };
-            
-            // Update sidebar badge
+
             if (typeof appInstance.updateTasksBadge === 'function') {
               appInstance.updateTasksBadge();
             }
-            appInstance.renderActivePage(); // Return to idle/refresh batch history
+            appInstance.renderActivePage();
           } else {
             alert("Erro durante importação: " + res.errors.join("\n"));
           }
         } catch (err) {
           alert(err.message);
+        } finally {
+          submittingImport = false;
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = originalText;
         }
       });
     }
 
-    // Rollback batch trigger
+    // Rollback batch trigger (with double-click guard)
     const rollbackBtns = document.querySelectorAll(".rollback-batch-btn");
     rollbackBtns.forEach(btn => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const batchId = btn.getAttribute("data-batch-id");
         const batch = app.batches.find(b => b.id === batchId);
-        
-        if (confirm(`Atenção! Você deseja reverter a importação do lote "${batch.filename}"?\nIsso irá desativar todas as ${batch.transaction_ids.length} transações importadas por este arquivo e recalcular os saldos instantaneamente.`)) {
+        if (!batch) return;
+
+        if (confirm(`Atenção! Você deseja reverter a importação do lote "${batch.filename}"?\nIsso irá desativar todas as ${(batch.transaction_ids || []).length} transações importadas por este arquivo e recalcular os saldos instantaneamente.`)) {
+          btn.disabled = true;
+          const origText = btn.textContent;
+          btn.textContent = "Revertendo...";
           try {
             await app.rollbackImportBatch(batchId);
             alert("Saldos revertidos com sucesso!");
-            
+
             if (typeof appInstance.updateTasksBadge === 'function') {
               appInstance.updateTasksBadge();
             }
-            appInstance.renderActivePage(); // Reload history
+            appInstance.renderActivePage();
           } catch (err) {
             alert(err.message);
+            btn.disabled = false;
+            btn.textContent = origText;
           }
         }
       });

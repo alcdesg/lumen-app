@@ -1,12 +1,13 @@
 /**
  * Storage.js
- * 
- * Handles relational storage of all data tables.
- * Connects directly to the OneDrive local filesystem folder using HTML5 File System Access API.
- * Falls back to LocalStorage when the folder is not connected or not supported.
+ *
+ * Handles relational storage of all data tables across 3 tiers:
+ * 1. Supabase Cloud (primary, with automatic pagination & chunked upserts)
+ * 2. OneDrive local filesystem folder (HTML5 File System Access API + IndexedDB)
+ * 3. Browser LocalStorage (cache & offline/demo fallback)
  */
 
-// Embedded default seed data for immediate wow-factor on first loading
+// Embedded default seed data for immediate wow-factor on demo mode loading
 const DEFAULT_ACCOUNTS = [
   {
     "id": "acc-1",
@@ -197,7 +198,7 @@ const DEFAULT_TRANSACTIONS = [
   }
 ];
 
-// Simple IndexedDB wrapper to store folder handles across page reloads
+// IndexedDB wrapper with proper handle cleanup
 const dbHelper = {
   open() {
     return new Promise((resolve, reject) => {
@@ -217,6 +218,9 @@ const dbHelper = {
     return new Promise((resolve, reject) => {
       const tx = db.transaction("handles", "readonly");
       const req = tx.objectStore("handles").get(key);
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => db.close();
+      tx.onerror = () => db.close();
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
@@ -226,6 +230,9 @@ const dbHelper = {
     return new Promise((resolve, reject) => {
       const tx = db.transaction("handles", "readwrite");
       const req = tx.objectStore("handles").put(val, key);
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => db.close();
+      tx.onerror = () => db.close();
       req.onsuccess = () => resolve(true);
       req.onerror = () => reject(req.error);
     });
@@ -235,11 +242,25 @@ const dbHelper = {
     return new Promise((resolve, reject) => {
       const tx = db.transaction("handles", "readwrite");
       const req = tx.objectStore("handles").delete(key);
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => db.close();
+      tx.onerror = () => db.close();
       req.onsuccess = () => resolve(true);
       req.onerror = () => reject(req.error);
     });
   }
 };
+
+function safeParseLocalStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw === undefined || raw === "") return fallback;
+    return JSON.parse(raw);
+  } catch (err) {
+    console.warn(`Cache local corrompido para "${key}", usando fallback seguro:`, err);
+    return fallback;
+  }
+}
 
 class Storage {
   constructor() {
@@ -247,22 +268,30 @@ class Storage {
     this.isUsingFileSystem = false;
     this.supabase = null;
     this.isUsingSupabase = false;
-    
-    // Fila sequencial (Mutex Promise Queue) para evitar gravação concorrente no Supabase
+    this.currentUserEmail = null;
+
+    // Client memoization keys to make init() idempotent (no orphaned Realtime/GoTrue instances)
+    this._clientUrl = null;
+    this._clientKey = null;
+    this._clientRemember = null;
+
+    this.realtimeChannel = null;
+    this.presenceChannel = null;
+    this.tabSessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    // Sequential write mutex to avoid concurrent Supabase writes
     this.writeQueue = Promise.resolve();
     this.lastSaveTime = 0;
   }
 
   /**
-   * Initializes the storage. Checks if a directory handle or Supabase connection was previously saved.
+   * Idempotent storage initialization: reuses existing Supabase client if already connected.
    */
   async init() {
-    // 1. Initialize Supabase if connected
     let savedUrl = localStorage.getItem("lumen_supabase_url");
     let savedKey = localStorage.getItem("lumen_supabase_key");
     let isConnected = localStorage.getItem("lumen_supabase_connected") === "true";
 
-    // Fallback to window config injection
     if (!savedUrl && window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) {
       savedUrl = window.LUMEN_CONFIG.SUPABASE_URL;
     }
@@ -270,7 +299,6 @@ class Storage {
       savedKey = window.LUMEN_CONFIG.SUPABASE_KEY;
     }
 
-    // Se encontrarmos URL e KEY via configuração, consideramos a conexão como ativa
     if (!isConnected && savedUrl && savedKey) {
       isConnected = true;
     }
@@ -282,28 +310,53 @@ class Storage {
           cleanUrl = cleanUrl.slice(0, -8).replace(/\/$/, "");
         }
         const remember = localStorage.getItem("lumen_supabase_remember") === "true";
-        const client = window.supabase.createClient(cleanUrl, savedKey, {
-          auth: {
-            persistSession: true,
-            storage: remember ? localStorage : sessionStorage
-          }
-        });
+
+        // Reuse existing Supabase client if config hasn't changed
+        let client = this.supabase;
+        if (
+          !client ||
+          this._clientUrl !== cleanUrl ||
+          this._clientKey !== savedKey ||
+          this._clientRemember !== remember
+        ) {
+          this.disconnectRealtime();
+          client = window.supabase.createClient(cleanUrl, savedKey, {
+            auth: {
+              persistSession: true,
+              storage: remember ? localStorage : sessionStorage
+            }
+          });
+          this._clientUrl = cleanUrl;
+          this._clientKey = savedKey;
+          this._clientRemember = remember;
+        }
+
         const { data: { session } } = await client.auth.getSession();
-        if (session) {
+        if (session && session.user) {
           this.supabase = client;
           this.isUsingSupabase = true;
-          console.log("Conectado com sucesso ao Supabase Cloud.");
+          this.currentUserEmail = session.user.email || null;
+          if (this.currentUserEmail) {
+            try {
+              localStorage.setItem("lumen_supabase_email", this.currentUserEmail);
+            } catch (_) { /* ignore storage quota */ }
+          }
         } else {
           console.warn("Sessão do Supabase expirada. Necessário fazer login novamente.");
           this.isUsingSupabase = false;
+          this.currentUserEmail = null;
         }
       } catch (err) {
         console.error("Erro ao restabelecer conexão com o Supabase:", err);
         this.isUsingSupabase = false;
+        this.currentUserEmail = null;
       }
+    } else {
+      this.isUsingSupabase = false;
+      this.currentUserEmail = null;
     }
 
-    // 2. Fallback to check OneDrive if not using Supabase
+    // Fallback to OneDrive if not using Supabase
     if (!this.isUsingSupabase) {
       try {
         const savedHandle = await dbHelper.get("onedrive_dir_handle");
@@ -312,20 +365,16 @@ class Storage {
           if ((await savedHandle.queryPermission(opts)) === "granted") {
             this.directoryHandle = savedHandle;
             this.isUsingFileSystem = true;
-            console.log("Conectado com sucesso ao diretório do OneDrive persistido.");
-          } else {
-            console.log("Diretório OneDrive persistido encontrado, necessita de re-autorização.");
           }
         }
       } catch (e) {
         console.warn("IndexedDB indisponível ou erro na inicialização do OneDrive:", e);
       }
     }
-
   }
 
   /**
-   * Log into Supabase database, persisting connection parameters.
+   * Logs into Supabase database, persisting connection parameters cleanly.
    */
   async loginSupabase(url, anonKey, email, password, remember = false) {
     if (!window.supabase) {
@@ -336,6 +385,8 @@ class Storage {
     if (cleanUrl.endsWith("/rest/v1")) {
       cleanUrl = cleanUrl.slice(0, -8).replace(/\/$/, "");
     }
+
+    this.disconnectRealtime();
 
     const client = window.supabase.createClient(cleanUrl, anonKey, {
       auth: {
@@ -349,13 +400,21 @@ class Storage {
     }
 
     this.supabase = client;
+    this._clientUrl = cleanUrl;
+    this._clientKey = anonKey;
+    this._clientRemember = remember;
     this.isUsingSupabase = true;
+    this.currentUserEmail = (data && data.user && data.user.email) ? data.user.email : email;
+
     localStorage.setItem("lumen_supabase_url", cleanUrl);
     localStorage.setItem("lumen_supabase_key", anonKey);
     localStorage.setItem("lumen_supabase_connected", "true");
     localStorage.setItem("lumen_supabase_remember", remember ? "true" : "false");
+    if (this.currentUserEmail) {
+      localStorage.setItem("lumen_supabase_email", this.currentUserEmail);
+    }
 
-    // Also disable OneDrive if active to prevent dual synchronization
+    // Disable OneDrive if active to prevent dual synchronization
     this.directoryHandle = null;
     this.isUsingFileSystem = false;
     await dbHelper.delete("onedrive_dir_handle");
@@ -364,15 +423,20 @@ class Storage {
   }
 
   /**
-   * Log out from Supabase database.
+   * Logs out from Supabase and clears all cached financial data.
    */
   async logoutSupabase() {
-    this.disconnectRealtime(); // Desconecta do Realtime e Presence antes de limpar credenciais
+    this.disconnectRealtime();
     if (this.supabase) {
       await this.supabase.auth.signOut();
     }
     this.supabase = null;
+    this._clientUrl = null;
+    this._clientKey = null;
+    this._clientRemember = null;
     this.isUsingSupabase = false;
+    this.currentUserEmail = null;
+
     localStorage.removeItem("lumen_supabase_connected");
     localStorage.removeItem("lumen_supabase_url");
     localStorage.removeItem("lumen_supabase_key");
@@ -380,17 +444,17 @@ class Storage {
     localStorage.removeItem("lumen_supabase_remember");
     sessionStorage.removeItem("lumen_active_user");
 
-    // Clear all financial data caches to prevent security leaks between sessions
+    // Clear all financial data caches to prevent leaks across sessions
     localStorage.removeItem("lumen_accounts");
     localStorage.removeItem("lumen_categories");
     localStorage.removeItem("lumen_transactions");
     localStorage.removeItem("lumen_batches");
+    localStorage.removeItem("lumen_scenarios");
+    localStorage.removeItem("lumen_scenario_items");
     localStorage.removeItem("lumen_settings");
+    localStorage.removeItem("lumen_chat_history");
   }
 
-  /**
-   * Signs up a new user credential directly in the Supabase project auth.
-   */
   async signUpUser(email, password) {
     if (!this.supabase) {
       throw new Error("Supabase não está conectado.");
@@ -398,9 +462,7 @@ class Storage {
     const { data, error } = await this.supabase.auth.signUp({
       email,
       password,
-      options: {
-        emailRedirectTo: null
-      }
+      options: { emailRedirectTo: null }
     });
     if (error) {
       throw new Error(error.message);
@@ -408,9 +470,6 @@ class Storage {
     return data;
   }
 
-  /**
-   * Fetches the user credentials list using PostgreSQL RPC.
-   */
   async getUsersList() {
     if (!this.supabase) {
       throw new Error("Supabase não está conectado.");
@@ -422,9 +481,6 @@ class Storage {
     return data || [];
   }
 
-  /**
-   * Excludes a user credential from Supabase Auth system using PostgreSQL RPC.
-   */
   async deleteUser(userId) {
     if (!this.supabase) {
       throw new Error("Supabase não está conectado.");
@@ -439,60 +495,53 @@ class Storage {
     return this.isUsingSupabase && this.supabase !== null;
   }
 
+  /**
+   * Clears financial tables in remote storage FIRST, then clears local cache only upon success.
+   */
   async clearDatabase() {
-    localStorage.setItem("lumen_accounts", JSON.stringify([]));
-    localStorage.setItem("lumen_categories", JSON.stringify([]));
-    localStorage.setItem("lumen_transactions", JSON.stringify([]));
-    localStorage.setItem("lumen_batches", JSON.stringify([]));
-    localStorage.setItem("lumen_scenarios", JSON.stringify([]));
-    localStorage.setItem("lumen_scenario_items", JSON.stringify([]));
-    localStorage.setItem("lumen_settings", JSON.stringify({ couple_names: "Paula & Alcides" }));
-
     if (this.isUsingSupabase && this.supabase) {
       try {
-        console.log("Limpando banco de dados completo do casal no Supabase Cloud...");
-        const results = await Promise.all([
-          this.supabase.from("transactions").delete().neq("id", "_non_existent_"),
-          this.supabase.from("batches").delete().neq("id", "_non_existent_"),
-          this.supabase.from("scenario_items").delete().neq("id", "_non_existent_"),
-          this.supabase.from("scenarios").delete().neq("id", "_non_existent_"),
-          this.supabase.from("accounts").delete().neq("id", "_non_existent_"),
-          this.supabase.from("categories").delete().neq("id", "_non_existent_"),
-          this.supabase.from("settings").delete().neq("key", "_non_existent_")
-        ]);
-        for (const res of results) {
-          if (res.error) throw res.error;
+        console.log("Limpando banco de dados financeiro no Supabase Cloud...");
+        this.lastSaveTime = Date.now();
+        // Delete child/dependent tables first
+        const tablesById = ["transactions", "batches", "scenario_items", "scenarios", "accounts", "categories"];
+        for (const tbl of tablesById) {
+          const { error } = await this.supabase.from(tbl).delete().neq("id", "_non_existent_");
+          if (error && error.code !== '42P01') throw error;
         }
+        const { error: errSet } = await this.supabase.from("settings").delete().neq("key", "_non_existent_");
+        if (errSet && errSet.code !== '42P01') throw errSet;
       } catch (e) {
         console.error("Falha ao limpar banco de dados no Supabase:", e);
         throw new Error("Falha ao redefinir banco na nuvem: " + e.message);
       }
     }
 
+    const emptyPayload = {
+      accounts: [],
+      categories: [],
+      transactions: [],
+      batches: [],
+      scenarios: [],
+      scenario_items: [],
+      settings: { couple_names: "Paula & Alcides" }
+    };
+
     if (this.isUsingFileSystem && this.directoryHandle) {
-      await this.saveToFileSystem({
-        accounts: [],
-        categories: [],
-        transactions: [],
-        batches: [],
-        scenarios: [],
-        scenario_items: [],
-        settings: { couple_names: "Paula & Alcides" }
-      });
+      await this.saveToFileSystem(emptyPayload);
     }
+
+    this.saveToLocalStorage(emptyPayload);
   }
 
   /**
-   * Prompts user to select the OneDrive folder, getting persistent read/write access.
-   * If a handle was previously connected, it attempts to directly ask the browser for re-permission
-   * without launching the folder picker overlay.
+   * Connects OneDrive folder without overwriting existing files if data is already present.
    */
   async connectOneDriveFolder() {
     if (!window.showDirectoryPicker) {
       throw new Error("A File System Access API não é suportada neste navegador. Use Chrome, Edge ou Opera.");
     }
     try {
-      // 1. Try to reuse the previously saved handle to bypass selecting the folder again
       const savedHandle = await dbHelper.get("onedrive_dir_handle");
       if (savedHandle) {
         const opts = { mode: "readwrite" };
@@ -504,16 +553,25 @@ class Storage {
         }
       }
 
-      // 2. If no saved handle or permission denied/dismissed, show directory picker
       const handle = await window.showDirectoryPicker();
       this.directoryHandle = handle;
       this.isUsingFileSystem = true;
       await dbHelper.set("onedrive_dir_handle", handle);
-      
-      // Load current local data and merge/sync to files on initial connect
-      const localData = this.loadFromLocalStorage();
-      await this.saveToFileSystem(localData);
-      
+
+      // Check if OneDrive folder already contains financial files before writing
+      const existingAccounts = await this.readJsonFile("accounts.json");
+      const existingTxs = await this.readJsonFile("transactions.json");
+      const folderHasData =
+        (Array.isArray(existingAccounts) && existingAccounts.length > 0) ||
+        (Array.isArray(existingTxs) && existingTxs.length > 0);
+
+      if (!folderHasData) {
+        const localData = this.loadFromLocalStorage();
+        await this.saveToFileSystem(localData);
+      } else {
+        console.log("Pasta OneDrive já contém dados financeiros; preservando arquivos existentes.");
+      }
+
       return true;
     } catch (e) {
       console.error("Falha ao conectar pasta:", e);
@@ -521,9 +579,6 @@ class Storage {
     }
   }
 
-  /**
-   * Disconnects OneDrive folder, reverting to browser LocalStorage.
-   */
   async disconnectOneDriveFolder() {
     this.directoryHandle = null;
     this.isUsingFileSystem = false;
@@ -544,34 +599,73 @@ class Storage {
   }
 
   /**
+   * Fetches all rows from a Supabase table using deterministic pagination (1,000 rows per page).
+   * Eliminates PostgREST's default 1,000-row silent truncation.
+   */
+  async fetchAllRows(table, orderCols = ["id"], ignoreMissing = false) {
+    const pageSize = 1000;
+    const allRows = [];
+    let from = 0;
+
+    while (true) {
+      let query = this.supabase.from(table).select("*");
+      for (const col of orderCols) {
+        query = query.order(col, { ascending: true });
+      }
+      query = query.range(from, from + pageSize - 1);
+
+      const { data, error } = await query;
+      if (error) {
+        if (ignoreMissing && error.code === '42P01') {
+          return [];
+        }
+        throw error;
+      }
+
+      const batch = data || [];
+      allRows.push(...batch);
+
+      if (batch.length < pageSize) {
+        break;
+      }
+      from += pageSize;
+    }
+
+    return allRows;
+  }
+
+  /**
+   * Upserts rows into Supabase in safe chunks to avoid payload limits.
+   */
+  async upsertInChunks(table, rows, chunkSize = 500, ignoreMissing = false) {
+    if (!rows || rows.length === 0) return;
+    for (let i = 0; i < rows.length; i += chunkSize) {
+      const chunk = rows.slice(i, i + chunkSize);
+      const { error } = await this.supabase.from(table).upsert(chunk);
+      if (error) {
+        if (ignoreMissing && error.code === '42P01') return;
+        throw error;
+      }
+    }
+  }
+
+  /**
    * Loads all relational data tables.
    */
   async loadData() {
     if (this.isUsingSupabase && this.supabase) {
       try {
-        console.log("Lendo dados diretamente do Supabase Cloud...");
-        const { data: accounts, error: errAcc } = await this.supabase.from("accounts").select("*");
-        if (errAcc) throw errAcc;
+        console.log("Lendo dados paginados do Supabase Cloud...");
+        const [accounts, categories, transactions, batches, scenarios, scenarioItems, settings] = await Promise.all([
+          this.fetchAllRows("accounts", ["id"]),
+          this.fetchAllRows("categories", ["id"]),
+          this.fetchAllRows("transactions", ["id", "version"]),
+          this.fetchAllRows("batches", ["id"]),
+          this.fetchAllRows("scenarios", ["id"], true),
+          this.fetchAllRows("scenario_items", ["id"], true),
+          this.fetchAllRows("settings", ["key"])
+        ]);
 
-        const { data: categories, error: errCat } = await this.supabase.from("categories").select("*");
-        if (errCat) throw errCat;
-
-        const { data: transactions, error: errTx } = await this.supabase.from("transactions").select("*");
-        if (errTx) throw errTx;
-
-        const { data: batches, error: errBat } = await this.supabase.from("batches").select("*");
-        if (errBat) throw errBat;
-
-        const { data: scenarios, error: errScen } = await this.supabase.from("scenarios").select("*");
-        if (errScen && errScen.code !== '42P01') throw errScen; // Ignore if table doesn't exist yet in Supabase before migration run
-
-        const { data: scenarioItems, error: errItems } = await this.supabase.from("scenario_items").select("*");
-        if (errItems && errItems.code !== '42P01') throw errItems;
-
-        const { data: settings, error: errSet } = await this.supabase.from("settings").select("*");
-        if (errSet) throw errSet;
-
-        // Reconstruct settings object from key-value rows
         let settingsObj = { couple_names: "Paula & Alcides" };
         if (settings && settings.length > 0) {
           settings.forEach(s => {
@@ -580,17 +674,21 @@ class Storage {
         }
 
         const data = {
-          accounts: accounts || [],
-          categories: categories || [],
-          transactions: transactions || [],
-          batches: batches || [],
-          scenarios: scenarios || [],
-          scenario_items: scenarioItems || [],
+          accounts,
+          categories,
+          transactions,
+          batches,
+          scenarios,
+          scenario_items: scenarioItems,
           settings: settingsObj
         };
 
-        // Cache locally for offline read availability
-        this.saveToLocalStorage(data);
+        // Only overwrite local cache if cloud actually has data or local cache is empty
+        // (prevents wiping local offline data before a fresh-DB login migration prompt)
+        const hasCloudData = accounts.length > 0 || transactions.length > 0 || categories.length > 0;
+        if (hasCloudData) {
+          this.saveToLocalStorage(data);
+        }
         return data;
       } catch (e) {
         console.error("Falha ao carregar do Supabase Cloud:", e);
@@ -607,89 +705,93 @@ class Storage {
         const scenarios = (await this.readJsonFile("scenarios.json")) || [];
         const scenario_items = (await this.readJsonFile("scenario_items.json")) || [];
         let settings = await this.readJsonFile("settings.json");
-        
+
         if (!settings) {
           settings = { couple_names: "Paula & Alcides" };
         }
-        
+
         if (accounts && categories && transactions && batches) {
-          // Sync back to LocalStorage to ensure fallback is warm
           const data = { accounts, categories, transactions, batches, scenarios, scenario_items, settings };
           this.saveToLocalStorage(data);
           return data;
         } else {
-          console.warn("Arquivos ausentes ou vazios no OneDrive, usando dados locais.");
+          console.warn("Arquivos ausentes no OneDrive, usando dados locais.");
         }
       } catch (e) {
-        console.error("Erro ao ler arquivos do OneDrive, revertendo para dados locais:", e);
+        console.error("Erro ao ler arquivos do OneDrive:", e);
+        throw new Error("Erro ao ler arquivos da pasta OneDrive: " + e.message);
       }
     }
     return this.loadFromLocalStorage();
   }
 
   /**
-   * Saves all relational data tables.
+   * Saves all relational data tables through the sequential write mutex.
    */
-  async saveData({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], settings }) {
-    this.lastSaveTime = Date.now();
+  async saveData({
+    accounts,
+    categories,
+    transactions,
+    batches,
+    scenarios = [],
+    scenario_items = [],
+    settings,
+    syncSettings = true,
+    isAdmin = false
+  }) {
     const data = { accounts, categories, transactions, batches, scenarios, scenario_items, settings };
 
-    // Fila sequencial (Mutex) para garantir que apenas um salvamento ocorra por vez de forma ordenada
     return new Promise((resolve, reject) => {
       this.writeQueue = this.writeQueue.then(async () => {
         try {
+          this.lastSaveTime = Date.now();
+
           if (this.isUsingSupabase && this.supabase) {
-            console.log("Gravando dados diretamente no Supabase Cloud...");
+            console.log("Gravando dados no Supabase Cloud...");
             const { data: { user } } = await this.supabase.auth.getUser();
             if (!user) {
               throw new Error("Usuário não autenticado no Supabase.");
             }
 
-            // Add user_id to all rows
-            const accountsWithUser = accounts.map(a => ({ ...a, user_id: user.id }));
-            const categoriesWithUser = categories.map(c => ({ ...c, user_id: user.id }));
-            const batchesWithUser = batches.map(b => ({ ...b, user_id: user.id }));
-            const txsWithUser = transactions.map(t => ({ ...t, user_id: user.id }));
-            const scenariosWithUser = (scenarios || []).map(s => ({ ...s, user_id: user.id }));
-            const itemsWithUser = (scenario_items || []).map(i => ({ ...i, user_id: user.id }));
-            const settingsRows = Object.entries(settings || {}).map(([key, val]) => ({
-              key,
-              value: val,
-              user_id: user.id
-            }));
+            // Preserve existing user_id when present to avoid hijacking ownership across couple members
+            const accountsWithUser = (accounts || []).map(a => ({ ...a, user_id: a.user_id || user.id }));
+            const categoriesWithUser = (categories || []).map(c => ({ ...c, user_id: c.user_id || user.id }));
+            const batchesWithUser = (batches || []).map(b => ({ ...b, user_id: b.user_id || user.id }));
+            const txsWithUser = (transactions || []).map(t => ({ ...t, user_id: t.user_id || user.id }));
+            const scenariosWithUser = (scenarios || []).map(s => ({ ...s, user_id: s.user_id || user.id }));
+            const itemsWithUser = (scenario_items || []).map(i => ({ ...i, user_id: i.user_id || user.id }));
 
-            // Upsert all tables in parallel
-            const promises = [
-              this.supabase.from("accounts").upsert(accountsWithUser),
-              this.supabase.from("categories").upsert(categoriesWithUser),
-              this.supabase.from("batches").upsert(batchesWithUser),
-              this.supabase.from("transactions").upsert(txsWithUser),
-              this.supabase.from("settings").upsert(settingsRows)
-            ];
+            // Upsert parent tables before dependent tables
+            await this.upsertInChunks("accounts", accountsWithUser);
+            await this.upsertInChunks("categories", categoriesWithUser);
+            await this.upsertInChunks("batches", batchesWithUser);
+            await this.upsertInChunks("transactions", txsWithUser);
+            await this.upsertInChunks("scenarios", scenariosWithUser, 500, true);
+            await this.upsertInChunks("scenario_items", itemsWithUser, 500, true);
 
-            if (scenariosWithUser.length > 0) {
-              promises.push(this.supabase.from("scenarios").upsert(scenariosWithUser));
-            }
-            if (itemsWithUser.length > 0) {
-              promises.push(this.supabase.from("scenario_items").upsert(itemsWithUser));
-            }
-
-            const results = await Promise.all(promises);
-
-            for (const res of results) {
-              if (res.error && res.error.code !== '42P01') throw res.error;
+            if (syncSettings && settings) {
+              const restrictedKeys = new Set(["admin_master_password", "user_roles"]);
+              const settingsRows = Object.entries(settings)
+                .filter(([key, val]) => val !== undefined && (isAdmin || !restrictedKeys.has(key)))
+                .map(([key, val]) => ({
+                  key,
+                  value: val,
+                  user_id: user.id
+                }));
+              if (settingsRows.length > 0) {
+                await this.upsertInChunks("settings", settingsRows);
+              }
             }
 
-            // Also save to local storage for quick access
+            this.lastSaveTime = Date.now();
             this.saveToLocalStorage(data);
             resolve();
             return;
           }
 
-          // 1. Always save to LocalStorage for offline performance & safety
+          // Local / OneDrive mode
           this.saveToLocalStorage(data);
 
-          // 2. Try to sync to the OneDrive folder
           if (this.isUsingFileSystem && this.directoryHandle) {
             try {
               await this.saveToFileSystem(data);
@@ -708,14 +810,54 @@ class Storage {
   }
 
   /**
-   * Pushes current local storage database state to the Supabase Cloud.
+   * Explicitly deletes a scenario row from Supabase (cascades scenario_items via FK).
    */
-  async migrateLocalDataToSupabase() {
+  async deleteScenario(scenarioId) {
+    if (!this.isUsingSupabase || !this.supabase) return;
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        try {
+          this.lastSaveTime = Date.now();
+          const { error } = await this.supabase.from("scenarios").delete().eq("id", scenarioId);
+          if (error && error.code !== '42P01') throw error;
+          this.lastSaveTime = Date.now();
+          resolve();
+        } catch (e) {
+          reject(new Error("Falha ao excluir cenário no Supabase: " + e.message));
+        }
+      });
+    });
+  }
+
+  /**
+   * Explicitly deletes a scenario_item row from Supabase.
+   */
+  async deleteScenarioItem(itemId) {
+    if (!this.isUsingSupabase || !this.supabase) return;
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        try {
+          this.lastSaveTime = Date.now();
+          const { error } = await this.supabase.from("scenario_items").delete().eq("id", itemId);
+          if (error && error.code !== '42P01') throw error;
+          this.lastSaveTime = Date.now();
+          resolve();
+        } catch (e) {
+          reject(new Error("Falha ao excluir item de cenário no Supabase: " + e.message));
+        }
+      });
+    });
+  }
+
+  /**
+   * Pushes local storage snapshot to Supabase Cloud.
+   */
+  async migrateLocalDataToSupabase(snapshotData = null, isAdmin = true) {
     if (!this.isUsingSupabase || !this.supabase) {
       throw new Error("Supabase não está conectado.");
     }
-    const localData = this.loadFromLocalStorage();
-    await this.saveData(localData);
+    const localData = snapshotData || this.loadFromLocalStorage();
+    await this.saveData({ ...localData, syncSettings: true, isAdmin });
   }
 
   // --- File System Helpers ---
@@ -727,8 +869,10 @@ class Storage {
       const text = await file.text();
       return JSON.parse(text);
     } catch (e) {
-      // Return null to signify missing file rather than crashing
-      return null;
+      if (e && (e.name === "NotFoundError" || e.code === 8)) {
+        return null;
+      }
+      throw e;
     }
   }
 
@@ -746,46 +890,52 @@ class Storage {
     await this.writeJsonFile("batches.json", batches);
     await this.writeJsonFile("scenarios.json", scenarios);
     await this.writeJsonFile("scenario_items.json", scenario_items);
-    await this.writeJsonFile("settings.json", settings || { couple_names: "Paula & Alcides" });
+    if (settings) {
+      await this.writeJsonFile("settings.json", settings);
+    }
   }
 
   // --- LocalStorage Helpers ---
 
   loadFromLocalStorage() {
     return {
-      accounts: JSON.parse(localStorage.getItem("lumen_accounts") || "[]"),
-      categories: JSON.parse(localStorage.getItem("lumen_categories") || "[]"),
-      transactions: JSON.parse(localStorage.getItem("lumen_transactions") || "[]"),
-      batches: JSON.parse(localStorage.getItem("lumen_batches") || "[]"),
-      scenarios: JSON.parse(localStorage.getItem("lumen_scenarios") || "[]"),
-      scenario_items: JSON.parse(localStorage.getItem("lumen_scenario_items") || "[]"),
-      settings: JSON.parse(localStorage.getItem("lumen_settings") || '{"couple_names": "Paula & Alcides"}')
+      accounts: safeParseLocalStorage("lumen_accounts", []),
+      categories: safeParseLocalStorage("lumen_categories", []),
+      transactions: safeParseLocalStorage("lumen_transactions", []),
+      batches: safeParseLocalStorage("lumen_batches", []),
+      scenarios: safeParseLocalStorage("lumen_scenarios", []),
+      scenario_items: safeParseLocalStorage("lumen_scenario_items", []),
+      settings: safeParseLocalStorage("lumen_settings", { couple_names: "Paula & Alcides" })
     };
   }
 
   saveToLocalStorage({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], settings }) {
-    localStorage.setItem("lumen_accounts", JSON.stringify(accounts));
-    localStorage.setItem("lumen_categories", JSON.stringify(categories));
-    localStorage.setItem("lumen_transactions", JSON.stringify(transactions));
-    localStorage.setItem("lumen_batches", JSON.stringify(batches));
-    localStorage.setItem("lumen_scenarios", JSON.stringify(scenarios));
-    localStorage.setItem("lumen_scenario_items", JSON.stringify(scenario_items));
-    if (settings) {
-      localStorage.setItem("lumen_settings", JSON.stringify(settings));
+    try {
+      localStorage.setItem("lumen_accounts", JSON.stringify(accounts || []));
+      localStorage.setItem("lumen_categories", JSON.stringify(categories || []));
+      localStorage.setItem("lumen_transactions", JSON.stringify(transactions || []));
+      localStorage.setItem("lumen_batches", JSON.stringify(batches || []));
+      localStorage.setItem("lumen_scenarios", JSON.stringify(scenarios || []));
+      localStorage.setItem("lumen_scenario_items", JSON.stringify(scenario_items || []));
+      if (settings) {
+        localStorage.setItem("lumen_settings", JSON.stringify(settings));
+      }
+    } catch (err) {
+      // Never fail a confirmed cloud commit just because browser cache hit quota
+      console.warn("Aviso: não foi possível atualizar cache local (LocalStorage):", err);
     }
   }
 
-  /**
-   * Explicitly populates the LocalStorage with default seed data for guest/demo mode.
-   */
   populateDemoSeedData() {
-    localStorage.setItem("lumen_accounts", JSON.stringify(DEFAULT_ACCOUNTS));
-    localStorage.setItem("lumen_categories", JSON.stringify(DEFAULT_CATEGORIES));
-    localStorage.setItem("lumen_transactions", JSON.stringify(DEFAULT_TRANSACTIONS));
-    localStorage.setItem("lumen_batches", JSON.stringify([]));
-    localStorage.setItem("lumen_scenarios", JSON.stringify([]));
-    localStorage.setItem("lumen_scenario_items", JSON.stringify([]));
-    localStorage.setItem("lumen_settings", JSON.stringify({ couple_names: "Paula & Alcides" }));
+    this.saveToLocalStorage({
+      accounts: DEFAULT_ACCOUNTS,
+      categories: DEFAULT_CATEGORIES,
+      transactions: DEFAULT_TRANSACTIONS,
+      batches: [],
+      scenarios: [],
+      scenario_items: [],
+      settings: { couple_names: "Paula & Alcides" }
+    });
   }
 
   /**
@@ -794,60 +944,56 @@ class Storage {
   setupRealtimeSync(onDbChange, onPresenceChange) {
     if (!this.supabase || !this.isUsingSupabase) return;
 
-    // Desconecta inscrições anteriores se houver
     this.disconnectRealtime();
 
-    const email = localStorage.getItem("lumen_supabase_email") || "Convidado";
+    const email = this.currentUserEmail || localStorage.getItem("lumen_supabase_email") || "Convidado";
     let friendlyName = email.split('@')[0];
     friendlyName = friendlyName.charAt(0).toUpperCase() + friendlyName.slice(1);
     if (friendlyName.toLowerCase() === 'neto_gurgel') friendlyName = 'Alcides';
 
-    // 1. Canal Realtime para atualizações nas tabelas do Banco
     this.realtimeChannel = this.supabase
       .channel("lumen-db-changes")
       .on("postgres_changes", { event: "*", schema: "public" }, (payload) => {
-        console.log("Supabase Realtime: Alteração detectada no banco:", payload);
-        
-        // Evita loop infinito: só atualiza se a mudança veio de outro usuário
-        // ou se for uma atualização remota crítica
         onDbChange(payload);
       })
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.warn("Supabase Realtime status:", status);
+        }
+      });
 
-    // 2. Canal Presence para rastreamento de usuários online/offline
     this.presenceChannel = this.supabase.channel("lumen-online-users", {
-      config: { presence: { key: email } }
+      config: { presence: { key: `${email}#${this.tabSessionId}` } }
     });
 
     this.presenceChannel
       .on("presence", { event: "sync" }, () => {
         const state = this.presenceChannel.presenceState();
-        const onlineUsers = [];
+        const byEmail = new Map();
         Object.entries(state).forEach(([key, presences]) => {
           const userMeta = presences[0] || {};
-          onlineUsers.push({
-            email: key,
-            name: userMeta.name || key.split('@')[0],
-            online_at: userMeta.online_at
-          });
+          const cleanEmail = userMeta.email || key.split('#')[0];
+          if (!byEmail.has(cleanEmail)) {
+            byEmail.set(cleanEmail, {
+              email: cleanEmail,
+              name: userMeta.name || cleanEmail.split('@')[0],
+              online_at: userMeta.online_at
+            });
+          }
         });
-        onPresenceChange(onlineUsers);
+        onPresenceChange(Array.from(byEmail.values()));
       })
       .subscribe(async (status) => {
         if (status === "SUBSCRIBED") {
           await this.presenceChannel.track({
+            email,
             name: friendlyName,
             online_at: new Date().toISOString()
           });
         }
       });
-
-    console.log("Inscrições Realtime e Presence ativadas para:", friendlyName);
   }
 
-  /**
-   * Cleans up and disconnects all Supabase channels.
-   */
   disconnectRealtime() {
     if (this.supabase) {
       if (this.realtimeChannel) {
@@ -862,20 +1008,29 @@ class Storage {
   }
 
   /**
-   * Triggers the atomic rollback of a CSV import batch on the database via RPC.
+   * Triggers atomic rollback of a CSV import batch via Postgres RPC.
    */
   async rollbackImportBatch(batchId, email) {
     if (!this.supabase || !this.isUsingSupabase) return;
-    
-    this.lastSaveTime = Date.now();
-    console.log(`Solicitando reversão do lote "${batchId}" pelo usuário "${email}" no Supabase...`);
-    const { error } = await this.supabase.rpc("rollback_import_batch", {
-      target_batch_id: batchId,
-      active_user_email: email
+
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        try {
+          this.lastSaveTime = Date.now();
+          const { error } = await this.supabase.rpc("rollback_import_batch", {
+            target_batch_id: batchId,
+            active_user_email: email || this.currentUserEmail || ""
+          });
+          if (error) {
+            console.error("Erro na RPC de reversão:", error);
+            throw error;
+          }
+          this.lastSaveTime = Date.now();
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      });
     });
-    if (error) {
-      console.error("Erro na RPC de reversão:", error);
-      throw error;
-    }
   }
 }

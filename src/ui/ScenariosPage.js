@@ -280,9 +280,11 @@ class ScenariosPage {
       `;
     }
 
+    const draftNet = jux.draftNetTotal !== undefined ? jux.draftNetTotal : jux.scenarioNetTotal;
+    const hasMaterialized = jux.materializedNetTotal !== undefined && jux.materializedNetTotal !== 0;
     const formattedTargetDate = jux.targetDate ? new Date(jux.targetDate + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' }) : 'Data N/A';
     const formattedProjectedCash = jux.projectedCashOnTargetDate.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-    const formattedScenarioNet = (jux.scenarioNetTotal >= 0 ? '+' : '') + jux.scenarioNetTotal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    const formattedDraftAbs = Math.abs(draftNet).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
     const formattedHypothetical = jux.hypotheticalBalance.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
     const isHypotheticalPositive = jux.hypotheticalBalance >= 0;
@@ -313,11 +315,11 @@ class ScenariosPage {
               <div style="font-size: 14px; font-weight: 700; color: var(--text-main);">${formattedProjectedCash}</div>
             </div>
 
-            <span class="jux-operator" style="font-size: 18px; color: var(--text-muted); font-weight: 300;">${jux.scenarioNetTotal >= 0 ? '+' : '−'}</span>
+            <span class="jux-operator" style="font-size: 18px; color: var(--text-muted); font-weight: 300;">${draftNet >= 0 ? '+' : '−'}</span>
 
             <div class="jux-metric-item" style="text-align: right;">
-              <span style="font-size: 10px; color: var(--text-muted); text-transform: uppercase; font-weight: 600;">Resultado Líquido do Cenário</span>
-              <div style="font-size: 14px; font-weight: 700; color: ${jux.scenarioNetTotal >= 0 ? 'var(--color-income)' : 'var(--color-expense)'};">${formattedScenarioNet}</div>
+              <span style="font-size: 10px; color: var(--text-muted); text-transform: uppercase; font-weight: 600;">${hasMaterialized ? 'Impacto Restante (Rascunhos)' : 'Resultado Líquido do Cenário'}</span>
+              <div style="font-size: 14px; font-weight: 700; color: ${draftNet >= 0 ? 'var(--color-income)' : 'var(--color-expense)'};">${formattedDraftAbs}</div>
             </div>
 
             <span class="jux-operator" style="font-size: 18px; color: var(--text-muted); font-weight: 300;">=</span>
@@ -459,8 +461,8 @@ class ScenariosPage {
    * Renders UI Modals for creating/editing scenarios, items, and promotion dialogs.
    */
   static renderModals(app, state, activeScenario) {
-    const categories = app.categories || [];
-    const accounts = app.accounts || [];
+    const categories = (app.categories || []).filter(c => c.is_active);
+    const accounts = (app.accounts || []).filter(a => a.is_active);
 
     return `
       <!-- Modal Criar / Editar Cenário -->
@@ -758,24 +760,32 @@ class ScenariosPage {
         if (!sc) return;
         const isArch = sc.isArchived();
         if (confirm(`Deseja ${isArch ? 'desarquivar' : 'arquivar'} o cenário "${sc.name}"?`)) {
-          if (isArch) {
-            sc.archived_at = null;
-            await app.save();
-          } else {
-            await app.archiveScenario(id);
+          try {
+            if (isArch) {
+              await app.unarchiveScenario(id);
+            } else {
+              await app.archiveScenario(id);
+            }
+            reRender();
+          } catch (err) {
+            alert(err.message);
           }
-          reRender();
         }
       };
     });
 
     if (formScenario) {
+      let submittingScenario = false;
       formScenario.onsubmit = async (e) => {
         e.preventDefault();
+        if (submittingScenario) return;
         const id = document.getElementById('scenario-id').value;
         const name = document.getElementById('scenario-name').value;
         const description = document.getElementById('scenario-description').value;
+        const submitBtn = formScenario.querySelector('button[type="submit"]');
 
+        submittingScenario = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           if (id) {
             await app.updateScenario(id, { name, description });
@@ -787,6 +797,9 @@ class ScenariosPage {
           reRender();
         } catch (err) {
           alert('Erro ao salvar cenário: ' + err.message);
+        } finally {
+          submittingScenario = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       };
     }
@@ -874,8 +887,10 @@ class ScenariosPage {
     });
 
     if (formItem) {
+      let submittingItem = false;
       formItem.onsubmit = async (e) => {
         e.preventDefault();
+        if (submittingItem) return;
         const id = document.getElementById('item-id').value;
         const scenario_id = scenariosState.activeScenarioId;
         const type = document.getElementById('item-type').value;
@@ -885,7 +900,10 @@ class ScenariosPage {
         const member = document.getElementById('item-member').value;
         const category_id = document.getElementById('item-category').value || null;
         const account_id = document.getElementById('item-account').value || null;
+        const submitBtn = formItem.querySelector('button[type="submit"]');
 
+        submittingItem = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           if (id) {
             await app.updateScenarioItem(id, { type, amount, description, date, member, category_id, account_id });
@@ -896,6 +914,9 @@ class ScenariosPage {
           reRender();
         } catch (err) {
           alert('Erro ao salvar item: ' + err.message);
+        } finally {
+          submittingItem = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       };
     }
@@ -939,20 +960,31 @@ class ScenariosPage {
       document.getElementById('promote-description').value = item.description;
       document.getElementById('promote-amount').value = item.amount;
       document.getElementById('promote-date').value = item.date || FinancialEngine.formatDate(new Date());
-      document.getElementById('promote-account').value = item.account_id || (app.accounts[0] ? app.accounts[0].id : '');
-      document.getElementById('promote-category').value = item.category_id || (app.categories[0] ? app.categories[0].id : '');
+
+      const activeAccounts = (app.accounts || []).filter(a => a.is_active);
+      document.getElementById('promote-account').value = item.account_id || (activeAccounts[0] ? activeAccounts[0].id : '');
+
+      // Filter categories to active categories matching item.type (income vs expense)
+      const catSelect = document.getElementById('promote-category');
+      const matchingCats = (app.categories || [])
+        .filter(c => c.is_active && c.type === item.type)
+        .sort((a, b) => a.name.localeCompare(b.name));
+      catSelect.innerHTML = '<option value="">-- Selecione a Categoria --</option>' +
+        matchingCats.map(c => `<option value="${this.escapeHtml(c.id)}">${this.escapeHtml(c.name)}</option>`).join('');
+      const hasPreselected = item.category_id && matchingCats.some(c => c.id === item.category_id);
+      catSelect.value = hasPreselected ? item.category_id : (matchingCats[0] ? matchingCats[0].id : '');
 
       const updateStatusBadge = () => {
         const d = document.getElementById('promote-date').value;
         const todayStr = FinancialEngine.formatDate(new Date());
         const badge = document.getElementById('promote-status-badge');
         if (badge) {
-          if (d >= todayStr) {
-            badge.textContent = 'Previsto (Planejado)';
-            badge.style.color = 'var(--accent-primary)';
-          } else {
+          if (d <= todayStr) {
             badge.textContent = 'Realizado (Confirmado)';
             badge.style.color = 'var(--color-income)';
+          } else {
+            badge.textContent = 'Previsto (Planejado)';
+            badge.style.color = 'var(--accent-primary)';
           }
         }
       };
@@ -979,15 +1011,20 @@ class ScenariosPage {
     });
 
     if (formPromoteSingle) {
+      let submittingPromote = false;
       formPromoteSingle.onsubmit = async (e) => {
         e.preventDefault();
+        if (submittingPromote) return;
         const itemId = document.getElementById('promote-item-id').value;
         const description = document.getElementById('promote-description').value;
         const amount = document.getElementById('promote-amount').value;
         const date = document.getElementById('promote-date').value;
         const account_id = document.getElementById('promote-account').value;
         const category_id = document.getElementById('promote-category').value;
+        const submitBtn = formPromoteSingle.querySelector('button[type="submit"]');
 
+        submittingPromote = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           await app.promoteScenarioItem(itemId, { description, amount, date, account_id, category_id });
           closeSinglePromoteModal();
@@ -995,6 +1032,9 @@ class ScenariosPage {
           reRender();
         } catch (err) {
           alert('Erro ao promover item: ' + err.message);
+        } finally {
+          submittingPromote = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       };
     }
@@ -1038,8 +1078,10 @@ class ScenariosPage {
     if (btnCancelPromoteBatch) btnCancelPromoteBatch.onclick = () => closeBatchPromoteModal();
 
     if (formPromoteBatch) {
+      let submittingBatch = false;
       formPromoteBatch.onsubmit = async (e) => {
         e.preventDefault();
+        if (submittingBatch) return;
         const defaultAcc = document.getElementById('batch-default-account').value;
         const defaultCat = document.getElementById('batch-default-category').value;
         const selectedIds = state.scenariosState.selectedItemIds || [];
@@ -1051,6 +1093,9 @@ class ScenariosPage {
           category_id: item.category_id || defaultCat
         }));
 
+        const submitBtn = formPromoteBatch.querySelector('button[type="submit"]');
+        submittingBatch = true;
+        if (submitBtn) submitBtn.disabled = true;
         try {
           const results = await app.promoteScenarioItemsBatch(itemPromotions);
           closeBatchPromoteModal();
@@ -1059,6 +1104,9 @@ class ScenariosPage {
           reRender();
         } catch (err) {
           alert('Erro na promoção em lote: ' + err.message);
+        } finally {
+          submittingBatch = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       };
     }

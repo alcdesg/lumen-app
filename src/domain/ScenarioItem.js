@@ -1,9 +1,21 @@
 /**
  * ScenarioItem.js
- * 
+ *
  * Domain entity representing an isolated item inside a simulation Scenario.
  */
 class ScenarioItem {
+  static isValidCalendarDate(dateStr) {
+    if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return false;
+    }
+    const [y, m, d] = dateStr.split('-').map(Number);
+    if (y < 1970 || y > 2150 || m < 1 || m > 12 || d < 1 || d > 31) {
+      return false;
+    }
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
   constructor({
     id,
     scenario_id,
@@ -23,18 +35,30 @@ class ScenarioItem {
     created_by_user = null,
     user_id = null
   }) {
-    this.id = id || `scen-item-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    this.id = id || (
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `scen-item-${crypto.randomUUID()}`
+        : `scen-item-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
+    );
     this.scenario_id = scenario_id;
-    this.type = type === 'income' ? 'income' : 'expense';
-    this.amount = Math.abs(Number(amount) || 0);
-    this.description = description ? description.trim() : '';
-    this.date = date || '';
+    this.type = type;
+    const parsedAmount = amount === '' || amount === null || amount === undefined ? NaN : Number(amount);
+    this.amount = Number.isFinite(parsedAmount) ? Math.round(parsedAmount * 100) / 100 : parsedAmount;
+    this.description = typeof description === 'string' ? description.trim() : '';
+    this.date = typeof date === 'string' ? date.trim() : '';
     this.category_id = category_id || null;
     this.account_id = account_id || null;
     this.member = member || 'Casal';
-    this.status = status === 'materialized' ? 'materialized' : 'draft';
+    this.status = status;
     this.materialized_transaction_id = materialized_transaction_id || null;
-    this.valor_orcado = valor_orcado !== null && valor_orcado !== undefined ? Number(valor_orcado) : null;
+
+    if (valor_orcado === '' || valor_orcado === null || valor_orcado === undefined) {
+      this.valor_orcado = null;
+    } else {
+      const parsedOrcado = Number(valor_orcado);
+      this.valor_orcado = Number.isFinite(parsedOrcado) ? Math.round(parsedOrcado * 100) / 100 : parsedOrcado;
+    }
+
     this.data_orcada = data_orcada || null;
     this.created_at = created_at || new Date().toISOString();
     this.updated_at = updated_at || new Date().toISOString();
@@ -49,14 +73,31 @@ class ScenarioItem {
     if (!this.description) {
       throw new Error('A descrição do item é obrigatória.');
     }
-    if (isNaN(this.amount) || this.amount <= 0) {
-      throw new Error('O valor do item deve ser maior que zero.');
+    if (!Number.isFinite(this.amount) || this.amount <= 0) {
+      throw new Error('O valor do item deve ser um número válido maior que zero.');
     }
-    if (!this.date || !/^\d{4}-\d{2}-\d{2}$/.test(this.date)) {
-      throw new Error('A data do item é obrigatória e deve estar no formato AAAA-MM-DD.');
+    if (!ScenarioItem.isValidCalendarDate(this.date)) {
+      throw new Error('A data do item é obrigatória e deve ser válida no formato AAAA-MM-DD.');
     }
     if (this.type !== 'expense' && this.type !== 'income') {
       throw new Error('O tipo deve ser "expense" (despesa) ou "income" (receita).');
+    }
+    if (this.status !== 'draft' && this.status !== 'materialized') {
+      throw new Error('O status do item deve ser "draft" ou "materialized".');
+    }
+    if (this.member !== 'Paula' && this.member !== 'Alcides' && this.member !== 'Casal') {
+      throw new Error('O responsável deve ser "Paula", "Alcides" ou "Casal".');
+    }
+    if (this.status === 'materialized') {
+      if (!this.materialized_transaction_id) {
+        throw new Error('Item materializado deve referenciar a transação operacional criada.');
+      }
+      if (!Number.isFinite(this.valor_orcado) || this.valor_orcado <= 0) {
+        throw new Error('Item materializado deve conter valor_orcado válido.');
+      }
+      if (!ScenarioItem.isValidCalendarDate(this.data_orcada)) {
+        throw new Error('Item materializado deve conter data_orcada válida.');
+      }
     }
     return true;
   }

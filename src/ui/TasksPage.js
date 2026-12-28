@@ -39,11 +39,11 @@ class TasksPage {
         }
 
         pendingRows += `
-          <tr data-tx-id="${t.id}">
+          <tr data-tx-id="${escapeHtml(t.id)}">
             <td style="font-weight: 500; color: var(--color-warning);">${formattedDate}</td>
-            <td style="font-weight: 600;">${t.description}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${cat.name}</span></td>
-            <td>${acc.name}</td>
+            <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
+            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
+            <td>${escapeHtml(acc.name)}</td>
             <td>${memberBadge}</td>
             <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
               ${sign}${formattedAmount}
@@ -127,11 +127,11 @@ class TasksPage {
         }
 
         futureRows += `
-          <tr data-tx-id="${t.id}">
+          <tr data-tx-id="${escapeHtml(t.id)}">
             <td style="font-weight: 500; color: var(--color-income);">${formattedDate}</td>
-            <td style="font-weight: 600;">${t.description}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${cat.name}</span></td>
-            <td>${acc.name}</td>
+            <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
+            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
+            <td>${escapeHtml(acc.name)}</td>
             <td>${memberBadge}</td>
             <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
               ${sign}${formattedAmount}
@@ -256,7 +256,7 @@ class TasksPage {
               </div>
               <div class="form-row">
                 <label for="reconcile-tx-amount">Valor Realizado (R$)*</label>
-                <input type="number" id="reconcile-tx-amount" step="0.01" required autocomplete="off">
+                <input type="number" id="reconcile-tx-amount" min="0.01" step="0.01" required autocomplete="off">
               </div>
             </div>
 
@@ -293,7 +293,7 @@ class TasksPage {
               </div>
               <div class="form-row">
                 <label for="edit-planned-tx-amount">Valor Planejado (R$)*</label>
-                <input type="number" id="edit-planned-tx-amount" step="0.01" required autocomplete="off">
+                <input type="number" id="edit-planned-tx-amount" min="0.01" step="0.01" required autocomplete="off">
               </div>
             </div>
 
@@ -326,9 +326,11 @@ class TasksPage {
     // Close modals handle
     const closeModal = () => {
       if (reconcileModal) reconcileModal.classList.remove("active");
+      if (typeof appInstance.flushPendingSyncIfIdle === 'function') appInstance.flushPendingSyncIfIdle();
     };
     const closeEditModal = () => {
       if (editModal) editModal.classList.remove("active");
+      if (typeof appInstance.flushPendingSyncIfIdle === 'function') appInstance.flushPendingSyncIfIdle();
     };
 
     if (closeReconcileBtn) {
@@ -376,12 +378,20 @@ class TasksPage {
       });
     });
 
-    // 3. Submit Reconcile Form
+    // 3. Submit Reconcile Form (with positive amount check & double-submit guard)
     if (reconcileForm) {
+      let submittingReconcile = false;
       reconcileForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (submittingReconcile) return;
+
         const txId = document.getElementById("reconcile-tx-id").value;
-        const actualAmountVal = Number(document.getElementById("reconcile-tx-amount").value);
+        const rawAmount = Number(document.getElementById("reconcile-tx-amount").value);
+        if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+          alert("Informe um valor numérico positivo maior que zero.");
+          return;
+        }
+        const actualAmountVal = Math.round(Math.abs(rawAmount) * 100) / 100;
         const actualDate = document.getElementById("reconcile-tx-date").value;
         const description = document.getElementById("reconcile-tx-description").value;
 
@@ -390,6 +400,9 @@ class TasksPage {
 
         const sign = tx.amount > 0 ? 1 : -1;
         const amount = actualAmountVal * sign;
+        const submitBtn = reconcileForm.querySelector('button[type="submit"]');
+        submittingReconcile = true;
+        if (submitBtn) submitBtn.disabled = true;
 
         try {
           app.reconcileTransaction(txId, {
@@ -400,23 +413,34 @@ class TasksPage {
           });
           await app.save();
           closeModal();
-          
+
           if (typeof appInstance.updateTasksBadge === 'function') {
             appInstance.updateTasksBadge();
           }
           appInstance.renderActivePage();
         } catch (err) {
           alert(err.message);
+        } finally {
+          submittingReconcile = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }
 
     // 3.5 Submit Edit Planned Form
     if (editForm) {
+      let submittingEditPlanned = false;
       editForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (submittingEditPlanned) return;
+
         const txId = document.getElementById("edit-planned-tx-id").value;
-        const amountVal = Number(document.getElementById("edit-planned-tx-amount").value);
+        const rawAmount = Number(document.getElementById("edit-planned-tx-amount").value);
+        if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+          alert("Informe um valor numérico positivo maior que zero.");
+          return;
+        }
+        const amountVal = Math.round(Math.abs(rawAmount) * 100) / 100;
         const date = document.getElementById("edit-planned-tx-date").value;
         const description = document.getElementById("edit-planned-tx-description").value;
 
@@ -425,6 +449,9 @@ class TasksPage {
 
         const sign = tx.amount > 0 ? 1 : -1;
         const amount = amountVal * sign;
+        const submitBtn = editForm.querySelector('button[type="submit"]');
+        submittingEditPlanned = true;
+        if (submitBtn) submitBtn.disabled = true;
 
         try {
           app.updateTransaction(txId, {
@@ -434,13 +461,16 @@ class TasksPage {
           });
           await app.save();
           closeEditModal();
-          
+
           if (typeof appInstance.updateTasksBadge === 'function') {
             appInstance.updateTasksBadge();
           }
           appInstance.renderActivePage();
         } catch (err) {
           alert(err.message);
+        } finally {
+          submittingEditPlanned = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }
@@ -449,6 +479,7 @@ class TasksPage {
     const postponeBtns = document.querySelectorAll(".resolve-postpone-btn");
     postponeBtns.forEach(btn => {
       btn.addEventListener("click", async (e) => {
+        if (btn.disabled) return;
         const row = e.target.closest("tr");
         const txId = row.getAttribute("data-tx-id");
         const tx = app.getActiveTransaction(txId);
@@ -456,16 +487,18 @@ class TasksPage {
         if (tx) {
           const nextDate = FinancialEngine.addDays(tx.date, 7);
           if (confirm(`Deseja adiar o vencimento de "${tx.description}" para ${nextDate.split('-').reverse().join('/')}?`)) {
+            btn.disabled = true;
             try {
               app.updateTransaction(txId, { date: nextDate });
               await app.save();
-              
+
               if (typeof appInstance.updateTasksBadge === 'function') {
                 appInstance.updateTasksBadge();
               }
               appInstance.renderActivePage();
             } catch (err) {
               alert(err.message);
+              btn.disabled = false;
             }
           }
         }
@@ -476,22 +509,25 @@ class TasksPage {
     const deleteBtns = document.querySelectorAll(".resolve-delete-btn");
     deleteBtns.forEach(btn => {
       btn.addEventListener("click", async (e) => {
+        if (btn.disabled) return;
         const row = e.target.closest("tr");
         const txId = row.getAttribute("data-tx-id");
         const tx = app.getActiveTransaction(txId);
 
         if (tx) {
           if (confirm(`Deseja realmente descartar a previsão "${tx.description}" de R$ ${Math.abs(tx.amount).toFixed(2)}?\nEsta previsão não constará no histórico de caixa atual.`)) {
+            btn.disabled = true;
             try {
               app.deleteTransaction(txId);
               await app.save();
-              
+
               if (typeof appInstance.updateTasksBadge === 'function') {
                 appInstance.updateTasksBadge();
               }
               appInstance.renderActivePage();
             } catch (err) {
               alert(err.message);
+              btn.disabled = false;
             }
           }
         }
