@@ -31,6 +31,7 @@ class ApplicationController {
         search: '',
         type: 'all',
         account: 'all',
+        category: 'all',
         status: 'all',
         member: 'all',
         showTrash: false,
@@ -382,6 +383,10 @@ class ApplicationController {
       case 'recurring':
         html = RecurringPage.render(this.app, this.state);
         pageClass = RecurringPage;
+        break;
+      case 'budgets':
+        html = BudgetsPage.render(this.app, this.state);
+        pageClass = BudgetsPage;
         break;
       case 'accounts':
         html = AccountsPage.render(this.app, this.state);
@@ -970,6 +975,33 @@ class ApplicationController {
       this.renderActivePage();
     } else {
       window.location.hash = '#recurring';
+    }
+  }
+
+  openTransactionsForBudget({ categoryId, monthKey, member = 'all' }) {
+    const [y, m] = String(monthKey || '').split('-').map(Number);
+    let startDate = '';
+    let endDate = '';
+    if (y && m) {
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      startDate = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-01`;
+      endDate = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    }
+    this.state.txFilters = {
+      search: '',
+      type: 'expense',
+      account: 'all',
+      category: categoryId || 'all',
+      status: 'all',
+      member: member && member !== 'all' ? member : 'all',
+      showTrash: false,
+      startDate,
+      endDate
+    };
+    if (window.location.hash === '#transactions') {
+      this.renderActivePage();
+    } else {
+      window.location.hash = '#transactions';
     }
   }
 

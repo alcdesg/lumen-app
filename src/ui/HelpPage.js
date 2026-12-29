@@ -75,7 +75,20 @@ class HelpPage {
               <li>Gere uma chave pessoal (armazenada apenas como hash SHA-256), copie a URL MCP e o prompt pronto.</li>
               <li>Cole a chave somente no <em>Secure Credentials Store</em> do Muse — a conexão fica salva na nuvem da Meta para todos os seus dispositivos.</li>
               <li>Envie fotos de recibos/extratos, arquivos <strong>CSV/OFX</strong> ou áudios com vários gastos: o Muse valida em lote com prévia, sugestão de categorias e rollback de lote antes de gravar — e também monta o ambiente do zero via <code>setup_initial_workspace</code>.</li>
-              <li>Peça relatórios históricos comparativos (3/6/12 meses), transferências entre contas e exportação em CSV/JSON direto na conversa — sempre respeitando seu perfil e privacidade, com selo <strong>✨ via Muse</strong> na Auditoria.</li>
+              <li>Peça relatórios históricos comparativos (3/6/12 meses), transferências entre contas, acompanhamento de orçamentos (<code>list_budgets</code> / <code>manage_budget</code>) e exportação em CSV/JSON direto na conversa — sempre respeitando seu perfil e privacidade, com selo <strong>✨ via Muse</strong> na Auditoria.</li>
+            </ul>
+          </div>
+
+          <!-- Orçamentos Mensais por Categoria -->
+          <div class="section-card">
+            <h3 style="margin-bottom: 10px;">🎯 Orçamentos Mensais por Categoria</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              Em <a href="#budgets" style="color: var(--accent-secondary); font-weight: 600;">Orçamentos</a> (e no card resumo do <strong>Painel Lumen</strong>), acompanhe em tempo real quanto ainda pode gastar em cada categoria de despesa:
+            </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li><strong>Padrão mensal + exceção pontual:</strong> defina um teto que vale todo mês e ajuste apenas meses sazonais (ex.: Dezembro) sem alterar os demais; excluir o ajuste restaura o teto padrão.</li>
+              <li><strong>Realizado + Previsto:</strong> a barra soma despesas confirmadas e planejadas em centavos exatos (ignorando transferências e ajustes de conciliação) com alertas automáticos em <strong>80%</strong> e <strong>100%</strong>.</li>
+              <li><strong>No Meta Muse IA:</strong> pergunte <em>"quanto ainda posso gastar em Supermercado este mês?"</em> ou peça para ajustar tetos usando <code>list_budgets</code> e <code>manage_budget</code>.</li>
             </ul>
           </div>
 

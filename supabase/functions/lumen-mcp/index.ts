@@ -26,6 +26,12 @@ import {
   setupInitialWorkspaceOp,
 } from "./block2.ts";
 import {
+  type BudgetRow,
+  getBudgetsSummaryForFinancialSummary,
+  listBudgetsOp,
+  manageBudgetOp,
+} from "./block3.ts";
+import {
   assertValidISODate,
   buildRecurringSeries,
   computeFinancialSummary,
@@ -37,6 +43,7 @@ import {
   decodeTxCursor,
   encodeTxCursor,
   exportDataOp,
+  fetchAllRows,
   formatTransactionCompact,
   fromCents,
   getTodaySaoPaulo,
@@ -204,7 +211,7 @@ const isoDateSchema = z
 
 const monthSchema = z
   .string()
-  .regex(/^\d{4}-\d{2}$/, 'Use mês no formato "AAAA-MM" (ex.: "2026-05").');
+  .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use mês no formato "AAAA-MM" (ex.: "2026-05").');
 
 const memberSchema = z.string().min(1).max(40);
 const statusSchema = z.enum(["planned", "confirmed"]);
@@ -225,9 +232,10 @@ const LUMEN_MCP_INSTRUCTIONS = [
   "4. Cartões de crédito e contas fixas funcionam como séries recorrentes mensais agrupadas por (descrição, responsável, categoria, conta, tipo). Sempre chame list_recurring_series primeiro para obter o series_key exato.",
   "5. Compras parceladas (Nx): use plan_or_apply_installments primeiro com dry_run: true, mostre o resumo mês a mês ao usuário e só chame com dry_run: false após confirmação.",
   "6. Conciliação bancária: sempre chame reconcile_account_balance com dry_run: true primeiro. Se houver pendências vencidas (overdue_planned_items), avise o usuário antes de aplicar o Ajuste de Conciliação (dry_run: false).",
-  "7. Proteção de histórico e retries: nunca passe allow_confirmed: true sem confirmação explícita; sempre confirme antes de chamar soft_delete_transaction ou rollback_import_batch; envie idempotency_key nas escritas para evitar duplicação em retries.",
+  "7. Proteção de histórico e retries: nunca passe allow_confirmed: true sem confirmação explícita; sempre confirme antes de chamar soft_delete_transaction, rollback_import_batch ou manage_budget(action='delete'); envie idempotency_key nas escritas para evitar duplicação em retries.",
   "8. Análises históricas, comparativos mensais e totais de período longo: use get_period_report (que agrega tudo em centavos exatos sem limite de 100 linhas). Para listar itens individuais além de 100, use search_transactions com cursor.",
-  "9. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
+  "9. Orçamentos mensais por categoria: para responder 'quanto ainda posso gastar em X este mês?' ou checar categorias perto de estourar, use list_budgets (ou o bloco budgets_summary já incluso em get_financial_summary). Para criar/ajustar tetos mensais recorrentes (month vazio) ou exceções de um mês específico (month='AAAA-MM'), use manage_budget.",
+  "10. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
 ].join("\n");
 
 const LUMEN_PLAYBOOK_GUIDE = {
@@ -274,6 +282,11 @@ const LUMEN_PLAYBOOK_GUIDE = {
       "Use get_period_report para comparativos de 3/6/12 meses, evolução mês a mês, maiores variações de categoria e divisão por responsável (sem truncar em 100 lançamentos).",
       "Use export_data(format='csv' | 'json') para gerar exportação pronta para planilha Excel ou JSON paginado.",
     ],
+    monthly_budgets: [
+      "Use list_budgets(month?, member?, only_at_risk?) para responder quanto resta gastar em cada categoria de despesa (soma Confirmado + Planejado, excluindo transferências e ajustes de conciliação).",
+      "Use manage_budget(action='upsert', category_name, limit_amount, member?, month?, alert_threshold?) para definir um teto mensal padrão (omitindo month) ou uma exceção apenas para um mês específico (ex.: month='2026-12').",
+      "Use manage_budget(action='delete', budget_id ou category_name + member + month) para remover um orçamento ou exceção mensal (restaurando o teto padrão naquele mês).",
+    ],
     scenarios: [
       "Use cenários para simular projetos/compras grandes (ex.: viagem, troca de carro) sem sujar o fluxo real.",
       "Somente quando decidido, promova itens rascunho com promote_scenario_items.",
@@ -310,7 +323,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
   const server = new McpServer(
     {
       name: "lumen-financial-controller",
-      version: "1.5.0",
+      version: "1.6.0",
     },
     {
       instructions: LUMEN_MCP_INSTRUCTIONS,
@@ -366,7 +379,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
     {
       title: "Resumo financeiro e projeção 30 dias",
       description:
-        "Calcula saldo confirmado hoje, saldo consolidado hoje, saldo projetado em 30 dias, menor saldo futuro (margem de decisão), dias até próxima receita, pendências vencidas e saldo por conta acessível.",
+        "Calcula saldo confirmado hoje, saldo consolidado hoje, saldo projetado em 30 dias, menor saldo futuro (margem de decisão), dias até próxima receita, pendências vencidas, saldo por conta acessível e resumo dos orçamentos mensais em atenção/estourados (budgets_summary).",
       inputSchema: z.object({
         reference_date: isoDateSchema
           .optional()
@@ -376,8 +389,18 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
     },
     async ({ reference_date }) => {
       try {
-        const state = await loadState(supabase, actor);
-        return okResult(computeFinancialSummary(state, reference_date));
+        const [state, rawBudgets] = await Promise.all([
+          loadState(supabase, actor),
+          fetchAllRows<BudgetRow>(supabase, "budgets", [{ column: "id" }]),
+        ]);
+        const summary = computeFinancialSummary(state, reference_date);
+        const budgets_summary = await getBudgetsSummaryForFinancialSummary(
+          supabase,
+          state,
+          reference_date,
+          rawBudgets,
+        );
+        return okResult({ ...summary, budgets_summary });
       } catch (err) {
         return errorResult(err);
       }
@@ -1747,6 +1770,92 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
     async (args) => {
       try {
         return okResult(await rollbackImportBatchOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 8. Monthly Category Budgets — Block 3 (2 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "list_budgets",
+    {
+      title: "Listar orçamentos mensais por categoria",
+      description:
+        "Retorna os tetos de despesa mensais ativos para o mês selecionado, com gasto confirmado, gasto previsto, total comprometido, saldo restante, % usado, status ('ok' / 'warning' >= alerta / 'exceeded' >= 100%) e lista de categorias com gasto sem orçamento definido.",
+      inputSchema: z.object({
+        month: monthSchema
+          .optional()
+          .describe('Mês de análise "AAAA-MM". Padrão: mês atual em Brasília.'),
+        member: memberSchema
+          .optional()
+          .describe('Opcional: filtrar por responsável ("all", "Casal", "Paula", "Alcides", etc.).'),
+        only_at_risk: z
+          .boolean()
+          .optional()
+          .describe("Se true, retorna apenas categorias em alerta (>= alert_threshold%) ou estouradas (>= 100%)."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await listBudgetsOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "manage_budget",
+    {
+      title: "Criar, atualizar ou remover orçamento mensal",
+      description:
+        "Cria/atualiza ('upsert') ou remove ('delete') um teto mensal de despesa por categoria. Omita 'month' (ou passe '') para teto mensal padrão; informe month='AAAA-MM' para ajuste/exceção válida apenas naquele mês. Rejeita receitas, 'Transferência' e 'Ajuste de Conciliação'.",
+      inputSchema: z.object({
+        action: z.enum(["upsert", "delete"]).describe("'upsert' para criar/atualizar ou 'delete' para remover."),
+        budget_id: z.string().optional().describe("ID do orçamento (opcional no upsert; recomendado no delete)."),
+        category_id: z.string().optional().describe("ID da categoria de despesa."),
+        category_name: z.string().optional().describe("Nome da categoria de despesa (ex.: 'Supermercado')."),
+        member: memberSchema
+          .optional()
+          .describe('Escopo de responsável: "all" (todos — padrão) ou nome específico ("Casal", "Paula", "Alcides", etc.).'),
+        month: z
+          .string()
+          .regex(/^(\d{4}-(0[1-9]|1[0-2]))?$/, 'Use "" para padrão mensal ou "AAAA-MM" para exceção de um mês.')
+          .optional()
+          .describe('Vigência: omita ou "" para teto padrão todo mês; "AAAA-MM" para exceção apenas daquele mês.'),
+        limit_amount: z
+          .number()
+          .positive("Informe um limite mensal maior que zero.")
+          .optional()
+          .describe("Obrigatório em action='upsert': valor máximo mensal em reais (> 0)."),
+        alert_threshold: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Percentual para alerta amarelo (1 a 100). Padrão: 80."),
+        idempotency_key: idempotencyKeySchema.optional(),
+      }),
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        const { idempotency_key, ...payload } = args;
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "manage_budget",
+            idempotency_key,
+            payload,
+            () => manageBudgetOp(supabase, actor, payload),
+          ),
+        );
       } catch (err) {
         return errorResult(err);
       }

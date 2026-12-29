@@ -1536,3 +1536,54 @@ revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from p
 revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from anon;
 revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from authenticated;
 grant execute on function public.mcp_rollback_import_batch(text, text, uuid) to service_role;
+
+-- ====================================================================
+-- BLOCK 3 MIGRATIONS: MONTHLY CATEGORY BUDGETS
+-- ====================================================================
+
+create table if not exists public.budgets (
+  id text primary key,
+  category_id text not null references public.categories(id) on delete cascade,
+  member text not null default 'all' check (char_length(trim(member)) between 1 and 40),
+  month_key text not null default '' check (month_key = '' or month_key ~ '^\d{4}-(0[1-9]|1[0-2])$'),
+  limit_amount numeric not null check (limit_amount > 0),
+  alert_threshold integer not null default 80 check (alert_threshold between 1 and 100),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  created_by_user text,
+  user_id uuid default auth.uid() references auth.users(id) on delete set null
+);
+
+create unique index if not exists uq_budgets_active_scope
+  on public.budgets (category_id, lower(trim(member)), month_key)
+  where is_active = true;
+
+create index if not exists idx_budgets_user_id on public.budgets (user_id);
+create index if not exists idx_budgets_category_id on public.budgets (category_id);
+
+alter table public.budgets enable row level security;
+
+drop policy if exists "budgets_select_authenticated" on public.budgets;
+drop policy if exists "budgets_insert_editors" on public.budgets;
+drop policy if exists "budgets_update_editors" on public.budgets;
+drop policy if exists "budgets_delete_editors" on public.budgets;
+
+create policy "budgets_select_authenticated" on public.budgets
+  for select to authenticated
+  using ((select auth.uid()) is not null);
+
+create policy "budgets_insert_editors" on public.budgets
+  for insert to authenticated
+  with check ((select private.current_user_role()) in ('admin', 'editor'));
+
+create policy "budgets_update_editors" on public.budgets
+  for update to authenticated
+  using ((select private.current_user_role()) in ('admin', 'editor'))
+  with check ((select private.current_user_role()) in ('admin', 'editor'));
+
+create policy "budgets_delete_editors" on public.budgets
+  for delete to authenticated
+  using ((select private.current_user_role()) in ('admin', 'editor'));
+
+alter publication supabase_realtime add table public.budgets;

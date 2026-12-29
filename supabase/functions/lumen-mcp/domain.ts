@@ -2113,9 +2113,9 @@ async function countEntityReferencesGlobally(
   supabase: SupabaseClient,
   field: "account_id" | "category_id",
   entityId: string,
-): Promise<{ activeTxCount: number; draftScenarioItemCount: number }> {
+): Promise<{ activeTxCount: number; draftScenarioItemCount: number; activeBudgetCount: number }> {
   // Check across ALL accounts in DB (not only actor-visible) to protect private-account integrity
-  const [txRows, scenItemRows] = await Promise.all([
+  const [txRows, scenItemRows, budgetRows] = await Promise.all([
     fetchAllRows<Pick<TransactionRow, "id" | "version" | "is_active" | "is_deleted" | "account_id" | "category_id">>(
       supabase,
       "transactions",
@@ -2126,6 +2126,13 @@ async function countEntityReferencesGlobally(
       "scenario_items",
       [{ column: "id" }],
     ),
+    field === "category_id"
+      ? fetchAllRows<{ id: string; category_id: string; is_active: boolean }>(
+        supabase,
+        "budgets",
+        [{ column: "id" }],
+      )
+      : Promise.resolve([] as Array<{ id: string; category_id: string; is_active: boolean }>),
   ]);
 
   const latestById = new Map<string, (typeof txRows)[number]>();
@@ -2150,7 +2157,16 @@ async function countEntityReferencesGlobally(
     }
   }
 
-  return { activeTxCount, draftScenarioItemCount };
+  let activeBudgetCount = 0;
+  if (field === "category_id") {
+    for (const b of budgetRows) {
+      if (b.is_active && b.category_id === entityId) {
+        activeBudgetCount++;
+      }
+    }
+  }
+
+  return { activeTxCount, draftScenarioItemCount, activeBudgetCount };
 }
 
 export async function manageAccountOp(
@@ -2362,9 +2378,9 @@ export async function manageCategoryOp(
 
   if (existing.is_active && !nextActive) {
     const refs = await countEntityReferencesGlobally(supabase, "category_id", existing.id);
-    if (refs.activeTxCount > 0 || refs.draftScenarioItemCount > 0) {
+    if (refs.activeTxCount > 0 || refs.draftScenarioItemCount > 0 || refs.activeBudgetCount > 0) {
       throw new DomainError(
-        `Não é possível desativar a categoria "${existing.name}": existem ${refs.activeTxCount} lançamento(s) ativo(s) e ${refs.draftScenarioItemCount} item(ns) de cenário em rascunho vinculados.`,
+        `Não é possível desativar a categoria "${existing.name}": existem ${refs.activeTxCount} lançamento(s) ativo(s), ${refs.draftScenarioItemCount} item(ns) de cenário em rascunho e ${refs.activeBudgetCount} orçamento(s) mensal(is) ativo(s) vinculados.`,
       );
     }
   }

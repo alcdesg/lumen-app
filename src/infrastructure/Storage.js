@@ -198,6 +198,42 @@ const DEFAULT_TRANSACTIONS = [
   }
 ];
 
+const DEFAULT_BUDGETS = [
+  {
+    "id": "bdg-demo-1",
+    "category_id": "cat-5",
+    "member": "all",
+    "month_key": "",
+    "limit_amount": 1200,
+    "alert_threshold": 80,
+    "is_active": true,
+    "created_at": "2026-07-01T10:00:00.000Z",
+    "updated_at": "2026-07-01T10:00:00.000Z"
+  },
+  {
+    "id": "bdg-demo-2",
+    "category_id": "cat-6",
+    "member": "all",
+    "month_key": "",
+    "limit_amount": 1000,
+    "alert_threshold": 80,
+    "is_active": true,
+    "created_at": "2026-07-01T10:00:00.000Z",
+    "updated_at": "2026-07-01T10:00:00.000Z"
+  },
+  {
+    "id": "bdg-demo-3",
+    "category_id": "cat-7",
+    "member": "all",
+    "month_key": "",
+    "limit_amount": 350,
+    "alert_threshold": 80,
+    "is_active": true,
+    "created_at": "2026-07-01T10:00:00.000Z",
+    "updated_at": "2026-07-01T10:00:00.000Z"
+  }
+];
+
 // IndexedDB wrapper with proper handle cleanup
 const dbHelper = {
   open() {
@@ -347,6 +383,7 @@ class Storage {
     localStorage.removeItem("lumen_batches");
     localStorage.removeItem("lumen_scenarios");
     localStorage.removeItem("lumen_scenario_items");
+    localStorage.removeItem("lumen_budgets");
     localStorage.removeItem("lumen_settings");
     localStorage.removeItem("lumen_chat_history");
     localStorage.removeItem("lumen_gemini_key");
@@ -645,7 +682,7 @@ class Storage {
         this.lastSaveTime = Date.now();
         // Delete child/dependent tables first; delete scenarios before scenario_items so ON DELETE CASCADE
         // can cleanly clear frozen materialized scenario_items while blocking direct deletions.
-        const tablesById = ["transactions", "batches", "scenarios", "scenario_items", "accounts", "categories"];
+        const tablesById = ["transactions", "batches", "scenarios", "scenario_items", "budgets", "accounts", "categories"];
         for (const tbl of tablesById) {
           const { error } = await this.supabase.from(tbl).delete().neq("id", "_non_existent_");
           if (error && error.code !== '42P01') throw error;
@@ -679,6 +716,7 @@ class Storage {
       batches: [],
       scenarios: [],
       scenario_items: [],
+      budgets: [],
       settings: { user_roles: {} }
     };
 
@@ -811,13 +849,14 @@ class Storage {
     if (this.isUsingSupabase && this.supabase) {
       try {
         console.log("Lendo dados paginados do Supabase Cloud...");
-        const [accounts, categories, transactions, batches, scenarios, scenarioItems, settings] = await Promise.all([
+        const [accounts, categories, transactions, batches, scenarios, scenarioItems, budgets, settings] = await Promise.all([
           this.fetchAllRows("accounts", ["id"]),
           this.fetchAllRows("categories", ["id"]),
           this.fetchAllRows("transactions", ["id", "version"]),
           this.fetchAllRows("batches", ["id"]),
           this.fetchAllRows("scenarios", ["id"], true),
           this.fetchAllRows("scenario_items", ["id"], true),
+          this.fetchAllRows("budgets", ["id"], true),
           this.fetchAllRows("settings", ["key"])
         ]);
 
@@ -838,6 +877,7 @@ class Storage {
           batches,
           scenarios,
           scenario_items: scenarioItems,
+          budgets,
           settings: settingsObj
         };
       } catch (e) {
@@ -854,6 +894,7 @@ class Storage {
         const batches = await this.readJsonFile("batches.json");
         const scenarios = (await this.readJsonFile("scenarios.json")) || [];
         const scenario_items = (await this.readJsonFile("scenario_items.json")) || [];
+        const budgets = (await this.readJsonFile("budgets.json")) || [];
         let settings = await this.readJsonFile("settings.json");
 
         if (!settings) {
@@ -861,7 +902,7 @@ class Storage {
         }
 
         if (accounts && categories && transactions && batches) {
-          const data = { accounts, categories, transactions, batches, scenarios, scenario_items, settings };
+          const data = { accounts, categories, transactions, batches, scenarios, scenario_items, budgets, settings };
           this.saveToLocalStorage(data);
           return data;
         } else {
@@ -885,11 +926,12 @@ class Storage {
     batches,
     scenarios = [],
     scenario_items = [],
+    budgets = [],
     settings,
     syncSettings = true,
     isAdmin = false
   }) {
-    const data = { accounts, categories, transactions, batches, scenarios, scenario_items, settings };
+    const data = { accounts, categories, transactions, batches, scenarios, scenario_items, budgets, settings };
 
     return new Promise((resolve, reject) => {
       this.writeQueue = this.writeQueue.then(async () => {
@@ -910,6 +952,7 @@ class Storage {
             const txsWithUser = (transactions || []).map(t => ({ ...t, user_id: t.user_id || user.id }));
             const scenariosWithUser = (scenarios || []).map(s => ({ ...s, user_id: s.user_id || user.id }));
             const itemsWithUser = (scenario_items || []).map(i => ({ ...i, user_id: i.user_id || user.id }));
+            const budgetsWithUser = (budgets || []).map(b => ({ ...b, user_id: b.user_id || user.id }));
 
             // Upsert parent tables before dependent tables
             await this.upsertInChunks("accounts", accountsWithUser);
@@ -918,6 +961,7 @@ class Storage {
             await this.upsertInChunks("transactions", txsWithUser);
             await this.upsertInChunks("scenarios", scenariosWithUser, 500, true);
             await this.upsertInChunks("scenario_items", itemsWithUser, 500, true);
+            await this.upsertInChunks("budgets", budgetsWithUser, 500, true);
 
             if (syncSettings && settings) {
               const restrictedKeys = new Set(["admin_master_password", "user_roles"]);
@@ -1184,6 +1228,29 @@ class Storage {
   }
 
   /**
+   * Explicitly deletes a budget row from Supabase.
+   */
+  async deleteBudget(budgetId) {
+    if (!this.isUsingSupabase || !this.supabase) return;
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        const regKey = `budgets:${budgetId}`;
+        try {
+          this.markSelfMutation("budgets", budgetId);
+          this.lastSaveTime = Date.now();
+          const { error } = await this.supabase.from("budgets").delete().eq("id", budgetId);
+          if (error && error.code !== '42P01') throw error;
+          this.lastSaveTime = Date.now();
+          resolve();
+        } catch (e) {
+          this._clearSelfMutations([regKey]);
+          reject(new Error("Falha ao excluir orçamento no Supabase: " + e.message));
+        }
+      });
+    });
+  }
+
+  /**
    * Pushes local storage snapshot to Supabase Cloud.
    */
   async migrateLocalDataToSupabase(snapshotData = null, isAdmin = true) {
@@ -1217,13 +1284,14 @@ class Storage {
     await writable.close();
   }
 
-  async saveToFileSystem({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], settings }) {
+  async saveToFileSystem({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], budgets = [], settings }) {
     await this.writeJsonFile("accounts.json", accounts);
     await this.writeJsonFile("categories.json", categories);
     await this.writeJsonFile("transactions.json", transactions);
     await this.writeJsonFile("batches.json", batches);
     await this.writeJsonFile("scenarios.json", scenarios);
     await this.writeJsonFile("scenario_items.json", scenario_items);
+    await this.writeJsonFile("budgets.json", budgets);
     if (settings) {
       await this.writeJsonFile("settings.json", settings);
     }
@@ -1239,11 +1307,12 @@ class Storage {
       batches: safeParseLocalStorage("lumen_batches", []),
       scenarios: safeParseLocalStorage("lumen_scenarios", []),
       scenario_items: safeParseLocalStorage("lumen_scenario_items", []),
+      budgets: safeParseLocalStorage("lumen_budgets", []),
       settings: safeParseLocalStorage("lumen_settings", { couple_names: "Paula & Alcides" })
     };
   }
 
-  saveToLocalStorage({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], settings }) {
+  saveToLocalStorage({ accounts, categories, transactions, batches, scenarios = [], scenario_items = [], budgets = [], settings }) {
     try {
       localStorage.setItem("lumen_accounts", JSON.stringify(accounts || []));
       localStorage.setItem("lumen_categories", JSON.stringify(categories || []));
@@ -1251,6 +1320,7 @@ class Storage {
       localStorage.setItem("lumen_batches", JSON.stringify(batches || []));
       localStorage.setItem("lumen_scenarios", JSON.stringify(scenarios || []));
       localStorage.setItem("lumen_scenario_items", JSON.stringify(scenario_items || []));
+      localStorage.setItem("lumen_budgets", JSON.stringify(budgets || []));
       if (settings) {
         localStorage.setItem("lumen_settings", JSON.stringify(settings));
       }
@@ -1269,6 +1339,7 @@ class Storage {
       batches: [],
       scenarios: [],
       scenario_items: [],
+      budgets: JSON.parse(JSON.stringify(DEFAULT_BUDGETS)),
       settings: { user_roles: {} }
     });
   }

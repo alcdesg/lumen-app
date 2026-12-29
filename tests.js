@@ -62,6 +62,7 @@ class MockStorage {
       batches: [],
       scenarios: [],
       scenario_items: [],
+      budgets: [],
       settings: { couple_names: 'Paula & Alcides', user_roles: {} }
     };
     this.isUsingSupabase = false;
@@ -77,6 +78,9 @@ class MockStorage {
   }
   async deleteScenarioItem(id) {
     this.db.scenario_items = (this.db.scenario_items || []).filter(i => i.id !== id);
+  }
+  async deleteBudget(id) {
+    this.db.budgets = (this.db.budgets || []).filter(b => b.id !== id);
   }
   isSupabaseConnected() { return false; }
   isOneDriveConnected() { return false; }
@@ -1248,6 +1252,191 @@ test("Bloco 2 - Importação OFX unificada com conciliação de planejado e Roll
   expect(restoredPlanned.amount).toBe(-1200);
   expect(restoredPlanned.version).toBe(3);
   expect(app.getActiveTransactions().length).toBe(1);
+});
+
+test("Bloco 3 - Cálculo de Orçamento Mensal (Confirmado + Planejado em centavos, exclusão de transferências/conciliação e alertas 80%/100%)", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const accA = app.addAccount({ name: "Conta Corrente", initial_balance: 5000 });
+  const accB = app.addAccount({ name: "Reserva", initial_balance: 1000 });
+  const catMarket = app.addCategory({ name: "Supermercado", type: "expense" });
+  const catLeisure = app.addCategory({ name: "Lazer", type: "expense" });
+  const catHealth = app.addCategory({ name: "Saúde", type: "expense" });
+  const catReconcile = app.addCategory({ name: "Ajuste de Conciliação", type: "expense" });
+  await app.save();
+
+  await app.upsertBudget({ category_id: catMarket.id, limit_amount: 1000, alert_threshold: 80 });
+  await app.upsertBudget({ category_id: catLeisure.id, limit_amount: 500, alert_threshold: 80 });
+  await app.upsertBudget({ category_id: catHealth.id, limit_amount: 400, alert_threshold: 80 });
+
+  // Supermercado: 500.35 confirmed + 300.65 planned = 801.00 -> 80.1% -> warning
+  app.addTransaction({ account_id: accA.id, category_id: catMarket.id, description: "Assaí", amount: -500.35, date: "2026-07-05", status: "confirmed" });
+  app.addTransaction({ account_id: accA.id, category_id: catMarket.id, description: "Compra Fim do Mês", amount: -300.65, date: "2026-07-25", status: "planned" });
+  // Lazer: 550.00 confirmed -> 110% -> exceeded (remaining -50)
+  app.addTransaction({ account_id: accA.id, category_id: catLeisure.id, description: "Restaurante", amount: -550, date: "2026-07-10", status: "confirmed" });
+  // Saúde: 100.00 confirmed -> 25% -> ok
+  app.addTransaction({ account_id: accA.id, category_id: catHealth.id, description: "Farmácia", amount: -100, date: "2026-07-12", status: "confirmed" });
+  // Out-of-month expense must be ignored
+  app.addTransaction({ account_id: accA.id, category_id: catHealth.id, description: "Exame Agosto", amount: -900, date: "2026-08-02", status: "planned" });
+  // Reconciliation adjustment and internal transfer must be excluded from budgets & unbudgeted
+  app.addTransaction({ account_id: accA.id, category_id: catReconcile.id, description: "Ajuste", amount: -250, date: "2026-07-15", status: "confirmed" });
+  app.addTransfer({ source_account_id: accA.id, destination_account_id: accB.id, amount: 800, date: "2026-07-16", status: "confirmed" });
+  await app.save();
+
+  const report = app.computeMonthlyBudgets("2026-07");
+  expect(report.month).toBe("2026-07");
+  expect(report.summary.budgets_count).toBe(3);
+  expect(report.summary.total_budgeted).toBe(1900);
+  expect(report.summary.total_confirmed_spent).toBe(1150.35);
+  expect(report.summary.total_planned_spent).toBe(300.65);
+  expect(report.summary.total_committed).toBe(1451);
+  expect(report.summary.exceeded_count).toBe(1);
+  expect(report.summary.warning_count).toBe(1);
+  expect(report.summary.ok_count).toBe(1);
+  expect(report.items_at_risk.length).toBe(2);
+  expect(report.unbudgeted_expenses.length).toBe(0);
+
+  // Ordered by severity: exceeded (Lazer) -> warning (Supermercado) -> ok (Saúde)
+  expect(report.items[0].category_name).toBe("Lazer");
+  expect(report.items[0].status).toBe("exceeded");
+  expect(report.items[0].remaining).toBe(-50);
+  expect(report.items[1].category_name).toBe("Supermercado");
+  expect(report.items[1].status).toBe("warning");
+  expect(report.items[1].percent_used).toBe(80.1);
+  expect(report.items[1].remaining).toBe(199);
+  expect(report.items[2].category_name).toBe("Saúde");
+  expect(report.items[2].status).toBe("ok");
+});
+
+test("Bloco 3 - Vigência Padrão vs Exceção de Mês Específico (override) e restauração ao excluir", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: "Conta Principal", initial_balance: 5000 });
+  const catMarket = app.addCategory({ name: "Supermercado", type: "expense" });
+  await app.save();
+
+  // Default monthly cap: R$ 1.800
+  const defBudget = await app.upsertBudget({ category_id: catMarket.id, limit_amount: 1800 });
+  // Specific-month override for December: R$ 2.500
+  const decOverride = await app.upsertBudget({ category_id: catMarket.id, month_key: "2026-12", limit_amount: 2500 });
+
+  app.addTransaction({ account_id: acc.id, category_id: catMarket.id, description: "Ceia Natal", amount: -2000, date: "2026-12-20", status: "planned" });
+  await app.save();
+
+  // November uses default (1800)
+  const nov = app.computeMonthlyBudgets("2026-11");
+  expect(nov.items.length).toBe(1);
+  expect(nov.items[0].budget_id).toBe(defBudget.id);
+  expect(nov.items[0].limit_amount).toBe(1800);
+  expect(nov.items[0].is_override).toBe(false);
+
+  // December uses override (2500) -> 2000/2500 = 80% warning (not exceeded)
+  const dec = app.computeMonthlyBudgets("2026-12");
+  expect(dec.items.length).toBe(1);
+  expect(dec.items[0].budget_id).toBe(decOverride.id);
+  expect(dec.items[0].limit_amount).toBe(2500);
+  expect(dec.items[0].is_override).toBe(true);
+  expect(dec.items[0].default_limit).toBe(1800);
+  expect(dec.items[0].status).toBe("warning");
+
+  // Deleting December override automatically restores default (1800 -> 2000/1800 exceeded!)
+  await app.deleteBudget(decOverride.id);
+  const decRestored = app.computeMonthlyBudgets("2026-12");
+  expect(decRestored.items.length).toBe(1);
+  expect(decRestored.items[0].budget_id).toBe(defBudget.id);
+  expect(decRestored.items[0].limit_amount).toBe(1800);
+  expect(decRestored.items[0].is_override).toBe(false);
+  expect(decRestored.items[0].status).toBe("exceeded");
+});
+
+test("Bloco 3 - Escopo por Responsável, totais sem dupla contagem, gastos sem orçamento e validações", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: "Conta Principal", initial_balance: 5000 });
+  const catMarket = app.addCategory({ name: "Supermercado", type: "expense" });
+  const catTrans = app.addCategory({ name: "Transporte", type: "expense" });
+  const catSalary = app.addCategory({ name: "Salário", type: "income" });
+  const catTransfer = app.addCategory({ name: "Transferência", type: "expense" });
+  await app.save();
+
+  // Rejects income category and systemic categories
+  let errIncome = "";
+  try { await app.upsertBudget({ category_id: catSalary.id, limit_amount: 1000 }); } catch (e) { errIncome = e.message; }
+  expect(errIncome.includes("Despesa")).toBe(true);
+
+  let errSystemic = "";
+  try { await app.upsertBudget({ category_id: catTransfer.id, limit_amount: 500 }); } catch (e) { errSystemic = e.message; }
+  expect(errSystemic.includes("sistêmica")).toBe(true);
+
+  let errSubCent = "";
+  try { await app.upsertBudget({ category_id: catMarket.id, limit_amount: 0.001 }); } catch (e) { errSubCent = e.message; }
+  expect(errSubCent.includes("positivo")).toBe(true);
+
+  // Both 'all' cap (1800) AND Paula sub-budget (600) on Supermercado
+  await app.upsertBudget({ category_id: catMarket.id, member: "all", limit_amount: 1800 });
+  await app.upsertBudget({ category_id: catMarket.id, member: "Paula", limit_amount: 600 });
+
+  // Category with active budget cannot be soft-deleted
+  expect(() => app.deleteCategory(catMarket.id)).toThrow("orçamento");
+
+  app.addTransaction({ account_id: acc.id, category_id: catMarket.id, description: "Mercado Paula", amount: -400, date: "2026-07-05", status: "confirmed", member: "Paula" });
+  app.addTransaction({ account_id: acc.id, category_id: catMarket.id, description: "Mercado Casal", amount: -500, date: "2026-07-10", status: "confirmed", member: "Casal" });
+  // Unbudgeted expense in Transporte
+  app.addTransaction({ account_id: acc.id, category_id: catTrans.id, description: "Uber", amount: -120, date: "2026-07-11", status: "confirmed", member: "Paula" });
+  await app.save();
+
+  // Unfiltered view: both cards shown, but summary does NOT double-count Supermercado!
+  const allView = app.computeMonthlyBudgets("2026-07");
+  expect(allView.items.length).toBe(2);
+  expect(allView.summary.total_budgeted).toBe(1800);
+  expect(allView.summary.total_committed).toBe(900);
+  expect(allView.unbudgeted_expenses.length).toBe(1);
+  expect(allView.unbudgeted_expenses[0].category_name).toBe("Transporte");
+  expect(allView.unbudgeted_expenses[0].total_spent).toBe(120);
+
+  // Member-filtered view ('Paula'): shows only Paula's sub-budget with Paula's spending (400 / 600)
+  const paulaView = app.computeMonthlyBudgets("2026-07", { memberFilter: "Paula" });
+  expect(paulaView.items.length).toBe(1);
+  expect(paulaView.items[0].member).toBe("Paula");
+  expect(paulaView.items[0].total_spent).toBe(400);
+  expect(paulaView.items[0].remaining).toBe(200);
+});
+
+test("Bloco 3 - Backup/Restore unificado preserva Orçamentos (e aceita backups antigos sem budgets)", async () => {
+  const app1 = new LumenApp(new MockStorage());
+  await app1.init();
+
+  app1.addAccount({ name: "Conta Corrente", initial_balance: 1000 });
+  const cat = app1.addCategory({ name: "Supermercado", type: "expense" });
+  await app1.save();
+
+  await app1.upsertBudget({ category_id: cat.id, member: "all", month_key: "", limit_amount: 1500, alert_threshold: 75 });
+  await app1.upsertBudget({ category_id: cat.id, member: "all", month_key: "2026-12", limit_amount: 2200, alert_threshold: 85 });
+
+  const backup = app1.buildBackupExport();
+  expect(backup.counts.budgets).toBe(2);
+  expect(backup.data.budgets.length).toBe(2);
+
+  // Restore into a fresh app
+  const app2 = new LumenApp(new MockStorage());
+  await app2.init();
+  const res = await app2.restoreBackupPayload(backup);
+  expect(res.budgets).toBe(2);
+  expect(app2.budgets.length).toBe(2);
+  expect(app2.computeMonthlyBudgets("2026-12").items[0].limit_amount).toBe(2200);
+  expect(app2.computeMonthlyBudgets("2026-07").items[0].limit_amount).toBe(1500);
+
+  // Legacy backup without budgets array must restore cleanly with 0 budgets
+  const legacyBackup = JSON.parse(JSON.stringify(backup));
+  delete legacyBackup.data.budgets;
+  const app3 = new LumenApp(new MockStorage());
+  await app3.init();
+  const resLegacy = await app3.restoreBackupPayload(legacyBackup);
+  expect(resLegacy.budgets).toBe(0);
+  expect(app3.budgets.length).toBe(0);
 });
 
 

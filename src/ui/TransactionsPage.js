@@ -5,6 +5,7 @@ class TransactionsPage {
       search: '',
       type: 'all',
       account: 'all',
+      category: 'all',
       status: 'all',
       member: 'all',
       showTrash: false,
@@ -39,6 +40,9 @@ class TransactionsPage {
       
       // Account match
       if (filters.account !== 'all' && t.account_id !== filters.account) return false;
+
+      // Category match
+      if (filters.category && filters.category !== 'all' && t.category_id !== filters.category) return false;
       
       // Status match
       if (filters.status !== 'all' && t.status !== filters.status) return false;
@@ -108,6 +112,14 @@ class TransactionsPage {
     app.accounts.filter(a => a.is_active).forEach(acc => {
       accountOptions += `<option value="${escapeHtml(acc.id)}" ${filters.account === acc.id ? 'selected' : ''}>${escapeHtml(acc.name)}</option>`;
     });
+
+    let categoryFilterOptions = '<option value="all">Todas Categorias</option>';
+    [...app.categories]
+      .filter(c => c.is_active)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .forEach(cat => {
+        categoryFilterOptions += `<option value="${escapeHtml(cat.id)}" ${filters.category === cat.id ? 'selected' : ''}>${escapeHtml(cat.name)}</option>`;
+      });
 
     const memberOptions = app.getMemberOptions();
     const memberFilterOptionsHtml = '<option value="all">Todos Responsáveis</option>' +
@@ -312,6 +324,10 @@ class TransactionsPage {
               <select id="tx-filter-account" class="filter-select">
                 ${accountOptions}
               </select>
+
+              <select id="tx-filter-category" class="filter-select">
+                ${categoryFilterOptions}
+              </select>
               
               <select id="tx-filter-status" class="filter-select">
                 <option value="all" ${filters.status === 'all' ? 'selected' : ''}>Todos Status</option>
@@ -456,6 +472,7 @@ class TransactionsPage {
     const searchInput = document.getElementById("tx-search-input");
     const filterType = document.getElementById("tx-filter-type");
     const filterAccount = document.getElementById("tx-filter-account");
+    const filterCategory = document.getElementById("tx-filter-category");
     const filterStatus = document.getElementById("tx-filter-status");
     const filterMember = document.getElementById("tx-filter-member");
     const toggleTrash = document.getElementById("tx-toggle-trash");
@@ -474,6 +491,7 @@ class TransactionsPage {
         search: searchInput ? searchInput.value : '',
         type: filterType ? filterType.value : 'all',
         account: filterAccount ? filterAccount.value : 'all',
+        category: filterCategory ? filterCategory.value : 'all',
         status: filterStatus ? filterStatus.value : 'all',
         member: filterMember ? filterMember.value : 'all',
         showTrash: toggleTrash ? toggleTrash.checked : false,
@@ -494,6 +512,7 @@ class TransactionsPage {
       searchInput.addEventListener("input", updateFilters);
       filterType.addEventListener("change", updateFilters);
       filterAccount.addEventListener("change", updateFilters);
+      if (filterCategory) filterCategory.addEventListener("change", updateFilters);
       filterStatus.addEventListener("change", updateFilters);
       filterMember.addEventListener("change", updateFilters);
     }

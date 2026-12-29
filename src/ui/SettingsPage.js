@@ -617,6 +617,7 @@ class SettingsPage {
             batches: batches !== null ? batches : app.batches,
             scenarios: app.scenarios,
             scenario_items: app.scenarioItems,
+            budgets: app.budgets,
             settings: app.settings,
             syncSettings: true,
             isAdmin: app.isAdmin()
@@ -705,6 +706,7 @@ class SettingsPage {
           const cBatch = Array.isArray(dataBlock.batches) ? dataBlock.batches.length : 0;
           const cScen = Array.isArray(dataBlock.scenarios) ? dataBlock.scenarios.length : 0;
           const cItems = Array.isArray(dataBlock.scenario_items) ? dataBlock.scenario_items.length : 0;
+          const cBudgets = Array.isArray(dataBlock.budgets) ? dataBlock.budgets.length : 0;
 
           const confirmMsg =
             `Confirmar restauração do backup "${file.name}"?\n\n` +
@@ -712,7 +714,8 @@ class SettingsPage {
             `• Categorias: ${cCat}\n` +
             `• Versões de movimentações: ${cTx}\n` +
             `• Lotes CSV: ${cBatch}\n` +
-            `• Cenários / Itens: ${cScen} / ${cItems}\n\n` +
+            `• Cenários / Itens: ${cScen} / ${cItems}\n` +
+            `• Orçamentos: ${cBudgets}\n\n` +
             `Os dados serão gravados e sincronizados no banco atual.`;
 
           if (!confirm(confirmMsg)) return;

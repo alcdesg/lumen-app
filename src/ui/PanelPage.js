@@ -497,6 +497,81 @@ class PanelPage {
     }
     categoryBreakdownHtml += '</div>';
 
+    // 6.5 Compute Monthly Budgets Snapshot for Panel Card
+    let panelBudgetsCardHtml = '';
+    if (typeof app.computeMonthlyBudgets === 'function' && activeAccounts.length > 0) {
+      const bReport = app.computeMonthlyBudgets(currentMonthKey);
+      const fmtCur = (v) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Number(v || 0));
+
+      if (bReport.items.length > 0) {
+        const highlightItems = bReport.items_at_risk.length > 0
+          ? bReport.items_at_risk.slice(0, 4)
+          : bReport.items.slice(0, 3);
+
+        const headerBadge = bReport.summary.exceeded_count > 0
+          ? `<span class="budget-status-pill budget-status-exceeded">${bReport.summary.exceeded_count} estourado(s)</span>`
+          : (bReport.summary.warning_count > 0
+            ? `<span class="budget-status-pill budget-status-warning">${bReport.summary.warning_count} em atenção</span>`
+            : `<span class="budget-status-pill budget-status-ok">Todos dentro do teto</span>`);
+
+        const rowsHtml = highlightItems.map(it => {
+          const lim = Math.max(0.01, it.limit_amount);
+          const confW = Math.min(100, Math.max(0, (it.confirmed_spent / lim) * 100));
+          const planW = Math.min(100 - confW, Math.max(0, (it.planned_spent / lim) * 100));
+          const tickPos = Math.min(98, Math.max(2, it.alert_threshold));
+          const rightText = it.remaining > 0
+            ? `<span style="color: var(--text-secondary);">Restam <strong style="color: var(--color-income);">${fmtCur(it.remaining)}</strong></span>`
+            : (it.remaining === 0
+              ? `<span style="color: var(--color-warning); font-weight: 700;">No limite (${fmtCur(0)})</span>`
+              : `<span style="color: var(--color-expense); font-weight: 700;">+${fmtCur(Math.abs(it.remaining))} acima</span>`);
+          return `
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; gap: 8px; flex-wrap: wrap;">
+                <span style="font-weight: 600; color: var(--text-main);">
+                  ${escapeHtml(it.category_name)}${!it.is_all_members ? ` <span style="color: var(--text-muted); font-weight: 400;">(${escapeHtml(it.member)})</span>` : ''}
+                </span>
+                <span style="font-size: 11px;">
+                  <strong>${fmtCur(it.total_spent)}</strong> / ${fmtCur(it.limit_amount)} (${it.percent_used.toFixed(0)}%) • ${rightText}
+                </span>
+              </div>
+              <div class="budget-bar-track" style="height: 7px;">
+                <div class="budget-bar-confirmed budget-fill-${it.status}" style="width: ${confW}%;"></div>
+                <div class="budget-bar-planned budget-fill-${it.status}" style="left: ${confW}%; width: ${planW}%;"></div>
+                <div class="budget-threshold-tick" style="left: ${tickPos}%;"></div>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        panelBudgetsCardHtml = `
+          <div class="section-card" style="display: flex; flex-direction: column; gap: 14px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <h3 style="margin: 0;">Orçamentos do Mês</h3>
+                ${headerBadge}
+                <span style="font-size: 12px; color: var(--text-muted);">
+                  Comprometido: <strong style="color: var(--text-main);">${fmtCur(bReport.summary.total_committed)}</strong> de ${fmtCur(bReport.summary.total_budgeted)} (${bReport.summary.percent_used.toFixed(0)}%)
+                </span>
+              </div>
+              <a href="#budgets" class="btn btn-secondary" style="padding: 5px 12px; font-size: 11px; text-decoration: none;">${canEdit ? 'Gerenciar Orçamentos →' : 'Ver Orçamentos →'}</a>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px;">
+              ${rowsHtml}
+            </div>
+          </div>
+        `;
+      } else if (canEdit) {
+        panelBudgetsCardHtml = `
+          <div class="section-card" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 14px 18px;">
+            <div style="font-size: 13px; color: var(--text-secondary);">
+              🎯 <strong>Orçamentos Mensais:</strong> defina tetos por categoria (ex.: Supermercado, Lazer) para acompanhar o consumo e receber alertas em 80% e 100%.
+            </div>
+            <a href="#budgets" class="btn btn-secondary" style="padding: 6px 12px; font-size: 12px; text-decoration: none;">Configurar Orçamentos →</a>
+          </div>
+        `;
+      }
+    }
+
     // 7. Return Page HTML
     return `
       <div class="panel-grid animate-fade-in">
@@ -540,6 +615,9 @@ class PanelPage {
 
         <!-- Monthly Closing Chart -->
         ${chartHtml}
+
+        <!-- Monthly Budgets Snapshot Card -->
+        ${panelBudgetsCardHtml}
 
         <!-- Row 1: Recent Activities & Accounts Balances -->
         <div class="recent-split" style="display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 20px; margin-bottom: 8px;">

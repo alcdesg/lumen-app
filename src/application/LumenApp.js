@@ -29,6 +29,7 @@ class LumenApp {
     this.batches = [];
     this.scenarios = [];
     this.scenarioItems = [];
+    this.budgets = [];
     this.settings = { user_roles: {} };
 
     // User session & RBAC (default 'admin' in offline/test mode, 'viewer' when Supabase connected until resolved)
@@ -48,6 +49,7 @@ class LumenApp {
       batchIds: new Set(),
       scenarioIds: new Set(),
       scenarioItemIds: new Set(),
+      budgetIds: new Set(),
       settingsKeys: new Set()
     };
   }
@@ -67,6 +69,7 @@ class LumenApp {
     this.batches = Array.isArray(data.batches) ? data.batches : [];
     this.scenarios = (data.scenarios || []).map(s => new Scenario(s));
     this.scenarioItems = (data.scenario_items || []).map(i => new ScenarioItem(i));
+    this.budgets = typeof Budget !== 'undefined' ? (data.budgets || []).map(b => new Budget(b)) : [];
     this.settings = data.settings || { user_roles: {} };
     this._resetPendingOps();
 
@@ -180,6 +183,7 @@ class LumenApp {
     });
     (this.transactions || []).forEach(t => { if (t && t.member) add(t.member); });
     (this.scenarioItems || []).forEach(i => { if (i && i.member) add(i.member); });
+    (this.budgets || []).forEach(b => { if (b && b.member && b.member !== 'all') add(b.member); });
     return Array.from(seen.values());
   }
 
@@ -352,6 +356,28 @@ class LumenApp {
           }
         }
 
+        // 3.5 Budgets (narrow dirty rows only)
+        if (ops.budgetIds.size > 0) {
+          const dirtyBudgets = this.budgets
+            .filter(b => ops.budgetIds.has(b.id))
+            .map(b => ({
+              id: b.id,
+              category_id: b.category_id,
+              member: b.member,
+              month_key: b.month_key,
+              limit_amount: b.limit_amount,
+              alert_threshold: b.alert_threshold,
+              is_active: b.is_active,
+              created_at: b.created_at,
+              updated_at: b.updated_at,
+              created_by_user: b.created_by_user,
+              ...(b.user_id ? { user_id: b.user_id } : {})
+            }));
+          if (dirtyBudgets.length > 0) {
+            await this.storage.upsertRows("budgets", dirtyBudgets, true);
+          }
+        }
+
         // 4. Settings keys
         if (ops.settingsKeys.size > 0) {
           await this.storage.saveSettingsKeys(
@@ -433,6 +459,7 @@ class LumenApp {
         batches: this.batches,
         scenarios: this.scenarios,
         scenario_items: this.scenarioItems,
+        budgets: this.budgets,
         settings: this.settings,
         syncSettings: Boolean(options.syncSettings),
         isAdmin: this.isAdmin()
@@ -592,6 +619,12 @@ class LumenApp {
     const draftScenarioRefs = this.scenarioItems.filter(i => i.status === 'draft' && i.category_id === id);
     if (draftScenarioRefs.length > 0) {
       throw new Error("Não é possível excluir uma categoria referenciada por itens em rascunho nos Cenários.");
+    }
+
+    // Check active monthly budgets referencing this category
+    const activeBudgetRefs = (this.budgets || []).filter(b => b && b.is_active && b.category_id === id);
+    if (activeBudgetRefs.length > 0) {
+      throw new Error(`Não é possível excluir uma categoria que possui ${activeBudgetRefs.length} orçamento(s) mensal(is) ativo(s). Remova os orçamentos vinculados primeiro.`);
     }
 
     category.is_active = false;
@@ -2947,6 +2980,19 @@ class LumenApp {
       created_by_user: i.created_by_user || null
     }));
 
+    const plainBudgets = (this.budgets || []).map(b => ({
+      id: b.id,
+      category_id: b.category_id,
+      member: b.member || 'all',
+      month_key: b.month_key || '',
+      limit_amount: Number(b.limit_amount),
+      alert_threshold: Number(b.alert_threshold ?? 80),
+      is_active: b.is_active !== false,
+      created_at: b.created_at,
+      updated_at: b.updated_at,
+      created_by_user: b.created_by_user || null
+    }));
+
     return {
       format: 'lumen-backup',
       format_version: 2,
@@ -2958,7 +3004,8 @@ class LumenApp {
         transactions: plainTransactions.length,
         batches: plainBatches.length,
         scenarios: plainScenarios.length,
-        scenario_items: plainScenarioItems.length
+        scenario_items: plainScenarioItems.length,
+        budgets: plainBudgets.length
       },
       data: {
         accounts: plainAccounts,
@@ -2967,6 +3014,7 @@ class LumenApp {
         batches: plainBatches,
         scenarios: plainScenarios,
         scenario_items: plainScenarioItems,
+        budgets: plainBudgets,
         settings: safeSettings
       }
     };
@@ -3045,10 +3093,11 @@ class LumenApp {
     const batches = Array.isArray(payload.batches) ? payload.batches : null;
     const scenarios = Array.isArray(payload.scenarios) ? payload.scenarios : null;
     const scenarioItems = Array.isArray(payload.scenario_items) ? payload.scenario_items : null;
+    const budgets = Array.isArray(payload.budgets) ? payload.budgets : null;
     const settings = (payload.settings && typeof payload.settings === 'object') ? payload.settings : null;
 
-    if (!accounts && !categories && !transactions && !batches && !scenarios && !scenarioItems) {
-      throw new Error('O backup não contém nenhuma coleção reconhecida (accounts, categories, transactions, batches, scenarios).');
+    if (!accounts && !categories && !transactions && !batches && !scenarios && !scenarioItems && !budgets) {
+      throw new Error('O backup não contém nenhuma coleção reconhecida (accounts, categories, transactions, batches, scenarios, budgets).');
     }
 
     const mergedAccounts = accounts ? accounts.map(a => new Account(a)) : (this.allAccounts.length > 0 ? this.allAccounts : this.accounts);
@@ -3057,6 +3106,7 @@ class LumenApp {
     const mergedBatches = batches !== null ? batches : this.batches;
     const mergedScenarios = scenarios ? scenarios.map(s => new Scenario(s)) : this.scenarios;
     const mergedScenarioItems = scenarioItems ? scenarioItems.map(i => new ScenarioItem(i)) : this.scenarioItems;
+    const mergedBudgets = budgets && typeof Budget !== 'undefined' ? budgets.map(b => new Budget(b)) : this.budgets;
 
     const mergedSettings = { ...(this.settings || {}) };
     if (settings) {
@@ -3075,6 +3125,7 @@ class LumenApp {
       batches: mergedBatches,
       scenarios: mergedScenarios,
       scenario_items: mergedScenarioItems,
+      budgets: mergedBudgets,
       settings: mergedSettings,
       syncSettings: true,
       isAdmin: true
@@ -3089,7 +3140,8 @@ class LumenApp {
       transactions: mergedTxs.length,
       batches: mergedBatches.length,
       scenarios: mergedScenarios.length,
-      scenario_items: mergedScenarioItems.length
+      scenario_items: mergedScenarioItems.length,
+      budgets: mergedBudgets.length
     };
   }
 
@@ -3228,6 +3280,328 @@ class LumenApp {
       createdCategories,
       skippedCategories,
       createdTransactions
+    };
+  }
+
+  // --- Monthly Category Budgets (Block 3 — Web + Parity with MCP) ---
+
+  /**
+   * Creates or updates an active monthly category budget (default month_key='' or specific month 'YYYY-MM').
+   * Enforces expense-only categories (blocks income, Transferência, Ajuste de Conciliação) and unique active scope.
+   */
+  async upsertBudget({
+    id = null,
+    category_id,
+    member = 'all',
+    month_key = '',
+    limit_amount,
+    alert_threshold = 80
+  }) {
+    this._requireEdit('gerenciar orçamentos');
+
+    const cat = this.categories.find(c => c.id === category_id && c.is_active);
+    if (!cat) {
+      throw new Error('Categoria não encontrada ou inativa.');
+    }
+    if (cat.type !== 'expense') {
+      throw new Error(`Orçamentos se aplicam apenas a categorias de Despesa ("${cat.name}" é Receita).`);
+    }
+    const normCatName = normalizeName(cat.name);
+    if (normCatName === 'transferencia' || normCatName === 'ajuste de conciliacao') {
+      throw new Error(`Não é permitido criar orçamento para a categoria sistêmica "${cat.name}".`);
+    }
+
+    const normMember = Budget.normalizeScopeMember(member);
+    const normMonth = Budget.normalizeMonthKey(month_key);
+    const nowIso = new Date().toISOString();
+
+    // Locate by explicit ID or by existing active scope (category_id + member + month_key)
+    let existing = id ? this.budgets.find(b => b.id === id) : null;
+    const scopeConflict = this.budgets.find(
+      b =>
+        b.is_active &&
+        b.category_id === cat.id &&
+        normalizeName(b.member) === normalizeName(normMember) &&
+        (b.month_key || '') === normMonth
+    );
+
+    if (existing && scopeConflict && existing.id !== scopeConflict.id) {
+      throw new Error(
+        `Já existe um orçamento ativo para "${cat.name}" (${normMember === 'all' ? 'Todos' : normMember}${normMonth ? ` em ${normMonth}` : ' padrão mensal'}).`
+      );
+    }
+    if (!existing && scopeConflict) {
+      existing = scopeConflict;
+    }
+
+    let target;
+    if (existing) {
+      const candidate = new Budget({
+        ...existing,
+        category_id: cat.id,
+        member: normMember,
+        month_key: normMonth,
+        limit_amount,
+        alert_threshold,
+        is_active: true,
+        updated_at: nowIso,
+        created_by_user: this.currentUserEmail || existing.created_by_user
+      });
+      candidate.validate();
+      Object.assign(existing, candidate);
+      target = existing;
+    } else {
+      target = new Budget({
+        category_id: cat.id,
+        member: normMember,
+        month_key: normMonth,
+        limit_amount,
+        alert_threshold,
+        is_active: true,
+        created_at: nowIso,
+        updated_at: nowIso,
+        created_by_user: this.currentUserEmail
+      });
+      target.validate();
+      this.budgets.push(target);
+    }
+
+    this._pendingOps.budgetIds.add(target.id);
+    await this.save();
+    return target;
+  }
+
+  /**
+   * Removes a budget (either a default cap or a specific-month override).
+   */
+  async deleteBudget(budgetId) {
+    this._requireEdit('remover orçamentos');
+    const idx = this.budgets.findIndex(b => b.id === budgetId);
+    if (idx === -1) {
+      throw new Error('Orçamento não encontrado.');
+    }
+
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    if (isSb && typeof this.storage.deleteBudget === 'function') {
+      await this.storage.deleteBudget(budgetId);
+      this.budgets = this.budgets.filter(b => b.id !== budgetId);
+      await this.init();
+    } else {
+      const removed = this.budgets[idx];
+      this.budgets.splice(idx, 1);
+      try {
+        await this.save();
+      } catch (err) {
+        this.budgets.splice(idx, 0, removed);
+        throw err;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Computes monthly budget consumption for a given monthKey ('YYYY-MM') in exact integer centavos.
+   * - Precedence: specific-month override (month_key === monthKey) overrides default (month_key === '')
+   *   for the same (category_id, normalized member).
+   * - Consumption sums Confirmed + Planned expenses in active accessible accounts,
+   *   excluding transfers (transfer_group_id) and 'Ajuste de Conciliação'.
+   * - Also returns unbudgeted expense categories with spending in the month and de-duplicated totals.
+   */
+  computeMonthlyBudgets(monthKey, { memberFilter = 'all' } = {}) {
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const targetMonth = (monthKey && Budget.isValidMonthKey(monthKey) && monthKey !== '')
+      ? monthKey
+      : todayStr.substring(0, 7);
+
+    const activeCatById = new Map(
+      this.categories
+        .filter(c => c.is_active && c.type === 'expense')
+        .map(c => [c.id, c])
+    );
+
+    // 1. Collect active expense transactions in targetMonth (excluding transfers & reconciliation)
+    const monthExpenses = this.getActiveTransactions().filter(t => {
+      if (!t || t.transfer_group_id) return false;
+      if (Number(t.amount) >= 0) return false;
+      if (!t.date || !t.date.startsWith(targetMonth)) return false;
+      const cat = activeCatById.get(t.category_id);
+      if (!cat) return false;
+      const normCat = normalizeName(cat.name);
+      if (normCat === 'transferencia' || normCat === 'ajuste de conciliacao') return false;
+      return true;
+    });
+
+    // Aggregate spending by category_id and by (category_id || normMember)
+    const spentByCatAll = new Map();
+    const spentByCatMember = new Map();
+    for (const tx of monthExpenses) {
+      const absCents = Math.abs(FinancialEngine.toCents(tx.amount));
+      const isConfirmed = tx.status === 'confirmed';
+
+      const allBucket = spentByCatAll.get(tx.category_id) || { confirmed: 0, planned: 0, count: 0 };
+      if (isConfirmed) allBucket.confirmed += absCents;
+      else allBucket.planned += absCents;
+      allBucket.count++;
+      spentByCatAll.set(tx.category_id, allBucket);
+
+      const mKey = `${tx.category_id}||${normalizeName(tx.member || 'Casal')}`;
+      const memBucket = spentByCatMember.get(mKey) || { confirmed: 0, planned: 0, count: 0 };
+      if (isConfirmed) memBucket.confirmed += absCents;
+      else memBucket.planned += absCents;
+      memBucket.count++;
+      spentByCatMember.set(mKey, memBucket);
+    }
+
+    // 2. Resolve effective budgets per (category_id || normMember): override wins over default
+    const activeBudgets = (this.budgets || []).filter(b => b && b.is_active && activeCatById.has(b.category_id));
+    const defaultsByScope = new Map();
+    const overridesByScope = new Map();
+
+    for (const b of activeBudgets) {
+      const scopeKey = `${b.category_id}||${normalizeName(b.member || 'all')}`;
+      if (!b.month_key) {
+        defaultsByScope.set(scopeKey, b);
+      } else if (b.month_key === targetMonth) {
+        overridesByScope.set(scopeKey, b);
+      }
+    }
+
+    const allScopes = new Set([...defaultsByScope.keys(), ...overridesByScope.keys()]);
+    const normFilter = Budget.normalizeScopeMember(memberFilter);
+    const items = [];
+    const budgetedCategoryIds = new Set();
+
+    for (const scopeKey of allScopes) {
+      const defB = defaultsByScope.get(scopeKey) || null;
+      const ovrB = overridesByScope.get(scopeKey) || null;
+      const effective = ovrB || defB;
+      if (!effective) continue;
+
+      const isAllMembers = normalizeName(effective.member) === 'all';
+      const matchesFilter = normFilter === 'all' || normalizeName(effective.member) === normalizeName(normFilter);
+
+      if (normFilter === 'all' || isAllMembers || matchesFilter) {
+        budgetedCategoryIds.add(effective.category_id);
+      }
+
+      if (!matchesFilter) {
+        continue;
+      }
+
+      const cat = activeCatById.get(effective.category_id);
+      const bucket = isAllMembers
+        ? (spentByCatAll.get(effective.category_id) || { confirmed: 0, planned: 0, count: 0 })
+        : (spentByCatMember.get(`${effective.category_id}||${normalizeName(effective.member)}`) || { confirmed: 0, planned: 0, count: 0 });
+
+      const limitCents = FinancialEngine.toCents(effective.limit_amount);
+      const totalSpentCents = bucket.confirmed + bucket.planned;
+      const remainingCents = limitCents - totalSpentCents;
+      const percentUsed = limitCents > 0 ? Math.round((totalSpentCents / limitCents) * 1000) / 10 : 0;
+      const threshold = Number(effective.alert_threshold || 80);
+
+      let status = 'ok';
+      if (totalSpentCents >= limitCents) status = 'exceeded';
+      else if (percentUsed >= threshold) status = 'warning';
+
+      items.push({
+        budget_id: effective.id,
+        category_id: effective.category_id,
+        category_name: cat.name,
+        member: effective.member,
+        is_all_members: isAllMembers,
+        month_key: effective.month_key || '',
+        is_override: Boolean(ovrB),
+        default_budget_id: defB ? defB.id : null,
+        default_limit: defB ? FinancialEngine.fromCents(FinancialEngine.toCents(defB.limit_amount)) : null,
+        limit_amount: FinancialEngine.fromCents(limitCents),
+        alert_threshold: threshold,
+        confirmed_spent: FinancialEngine.fromCents(bucket.confirmed),
+        planned_spent: FinancialEngine.fromCents(bucket.planned),
+        total_spent: FinancialEngine.fromCents(totalSpentCents),
+        remaining: FinancialEngine.fromCents(remainingCents),
+        percent_used: percentUsed,
+        transactions_count: bucket.count,
+        status
+      });
+    }
+
+    // Sort: exceeded -> warning -> ok, then highest % used, then category name
+    const statusOrder = { exceeded: 0, warning: 1, ok: 2 };
+    items.sort((a, b) =>
+      (statusOrder[a.status] - statusOrder[b.status]) ||
+      (b.percent_used - a.percent_used) ||
+      a.category_name.localeCompare(b.category_name)
+    );
+
+    // 3. De-duplicated summary totals (if a category has an 'all' budget, don't double-count member sub-budgets)
+    const categoriesWithAllBudget = new Set(items.filter(it => it.is_all_members).map(it => it.category_id));
+    let totalBudgetedCents = 0;
+    let totalConfirmedCents = 0;
+    let totalPlannedCents = 0;
+    let okCount = 0;
+    let warningCount = 0;
+    let exceededCount = 0;
+
+    for (const it of items) {
+      if (it.status === 'exceeded') exceededCount++;
+      else if (it.status === 'warning') warningCount++;
+      else okCount++;
+
+      if (!it.is_all_members && categoriesWithAllBudget.has(it.category_id)) {
+        continue;
+      }
+      totalBudgetedCents += FinancialEngine.toCents(it.limit_amount);
+      totalConfirmedCents += FinancialEngine.toCents(it.confirmed_spent);
+      totalPlannedCents += FinancialEngine.toCents(it.planned_spent);
+    }
+
+    const totalCommittedCents = totalConfirmedCents + totalPlannedCents;
+    const totalRemainingCents = totalBudgetedCents - totalCommittedCents;
+    const totalPercent = totalBudgetedCents > 0
+      ? Math.round((totalCommittedCents / totalBudgetedCents) * 1000) / 10
+      : 0;
+
+    // 4. Unbudgeted expense categories with spending in targetMonth
+    const unbudgetedExpenses = [];
+    for (const [catId, bucket] of spentByCatAll.entries()) {
+      if (budgetedCategoryIds.has(catId)) continue;
+      const cat = activeCatById.get(catId);
+      if (!cat) continue;
+      const scopedBucket = normFilter === 'all'
+        ? bucket
+        : (spentByCatMember.get(`${catId}||${normalizeName(normFilter)}`) || { confirmed: 0, planned: 0, count: 0 });
+      const totCents = scopedBucket.confirmed + scopedBucket.planned;
+      if (totCents <= 0) continue;
+      unbudgetedExpenses.push({
+        category_id: catId,
+        category_name: cat.name,
+        confirmed_spent: FinancialEngine.fromCents(scopedBucket.confirmed),
+        planned_spent: FinancialEngine.fromCents(scopedBucket.planned),
+        total_spent: FinancialEngine.fromCents(totCents),
+        transactions_count: scopedBucket.count
+      });
+    }
+    unbudgetedExpenses.sort((a, b) => b.total_spent - a.total_spent);
+
+    return {
+      month: targetMonth,
+      member_filter: normFilter,
+      summary: {
+        budgets_count: items.length,
+        total_budgeted: FinancialEngine.fromCents(totalBudgetedCents),
+        total_confirmed_spent: FinancialEngine.fromCents(totalConfirmedCents),
+        total_planned_spent: FinancialEngine.fromCents(totalPlannedCents),
+        total_committed: FinancialEngine.fromCents(totalCommittedCents),
+        remaining: FinancialEngine.fromCents(totalRemainingCents),
+        percent_used: totalPercent,
+        ok_count: okCount,
+        warning_count: warningCount,
+        exceeded_count: exceededCount,
+        at_risk_count: warningCount + exceededCount
+      },
+      items,
+      items_at_risk: items.filter(it => it.status === 'exceeded' || it.status === 'warning'),
+      unbudgeted_expenses: unbudgetedExpenses
     };
   }
 }
