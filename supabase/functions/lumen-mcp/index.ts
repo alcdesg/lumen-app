@@ -1,0 +1,1256 @@
+/**
+ * index.ts
+ *
+ * Remote MCP Server (Streamable HTTP) for Lumen — Personal Financial Controller.
+ * Built for Meta Muse IA (App, Web & WhatsApp Custom Connector) and any MCP client.
+ *
+ * Security & Integrity:
+ * - Deployed with verify_jwt = false; per-request constant-time Bearer Token auth
+ * - 2 separate tokens: Alcides (admin) and Paula (editor) in Supabase Secrets
+ * - Fail-closed RBAC, explicit allowed_emails isolation, streaming body size limit
+ * - ACID Postgres RPCs for append-only transaction versioning & scenario promotion
+ * - Compact JSON responses and bounded list tools optimized for WhatsApp/Muse context windows
+ */
+
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { z } from "zod";
+
+import { type ActorContext, authenticateRequest, DomainError } from "./auth.ts";
+import {
+  assertValidISODate,
+  buildRecurringSeries,
+  computeFinancialSummary,
+  confirmTransactionOp,
+  createTransactionOp,
+  formatTransactionCompact,
+  fromCents,
+  getTodaySaoPaulo,
+  getTransactionHistoryOp,
+  loadState,
+  manageAccountOp,
+  manageCategoryOp,
+  manageScenarioItemOp,
+  manageScenarioOp,
+  normalizeName,
+  planOrApplyInstallmentsOp,
+  promoteScenarioItemsOp,
+  reconcileAccountBalanceOp,
+  restoreTransactionOp,
+  softDeleteTransactionOp,
+  toCents,
+  updateRecurringBatchOp,
+  updateTransactionOp,
+} from "./domain.ts";
+
+const MAX_BODY_BYTES = 512 * 1024; // 512 KiB hard streaming cap
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id",
+  "Access-Control-Expose-Headers": "mcp-session-id, mcp-protocol-version",
+};
+
+function withCors(res: Response): Response {
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  const ct = (headers.get("content-type") || "").toLowerCase();
+  if (ct.startsWith("text/event-stream") && !headers.has("x-accel-buffering")) {
+    headers.set("X-Accel-Buffering", "no");
+  }
+  const body = NULL_BODY_STATUSES.has(res.status) ? null : res.body;
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return withCors(
+    new Response(JSON.stringify(payload), {
+      status,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    }),
+  );
+}
+
+/**
+ * Compact JSON (no pretty indentation) to preserve LLM context tokens on Muse / WhatsApp.
+ */
+function okResult(data: unknown) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
+  };
+}
+
+/**
+ * Only exposes DomainError messages verbatim; unexpected DB/runtime failures are logged and masked.
+ */
+function errorResult(err: unknown) {
+  if (err instanceof DomainError) {
+    return {
+      isError: true,
+      content: [{ type: "text" as const, text: JSON.stringify({ error: err.message }) }],
+    };
+  }
+  const internalMsg = err instanceof Error ? err.message : String(err);
+  console.error("[lumen-mcp] unexpected tool error:", internalMsg);
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({ error: "Erro interno ao executar a operação no Lumen." }),
+      },
+    ],
+  };
+}
+
+/**
+ * Reads request body with a strict streaming byte cap so Transfer-Encoding: chunked
+ * cannot bypass MAX_BODY_BYTES.
+ */
+async function readBoundedRequest(req: Request): Promise<Request | Response> {
+  const rawCl = req.headers.get("content-length");
+  if (rawCl !== null) {
+    if (!/^\d+$/.test(rawCl.trim())) {
+      return jsonResponse({ error: "Header Content-Length inválido." }, 400);
+    }
+    const parsedCl = Number(rawCl.trim());
+    if (parsedCl > MAX_BODY_BYTES) {
+      return jsonResponse({ error: "Payload excede o limite permitido (512 KiB)." }, 413);
+    }
+  }
+
+  if (req.method === "GET" || req.method === "HEAD" || !req.body) {
+    return req;
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return jsonResponse({ error: "Payload excede o limite permitido (512 KiB)." }, 413);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const headers = new Headers(req.headers);
+  headers.delete("transfer-encoding");
+  headers.set("content-length", String(total));
+
+  return new Request(req.url, {
+    method: req.method,
+    headers,
+    body: merged,
+  });
+}
+
+function getServiceSupabaseClient(): SupabaseClient {
+  const url = Deno.env.get("SUPABASE_URL");
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !serviceKey) {
+    throw new Error("Variáveis SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY indisponíveis no runtime.");
+  }
+  return createClient(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+// Pure JSON-Schema-safe Zod v4 schemas (no .refine(), no .default() on input schemas)
+const isoDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Use data no formato AAAA-MM-DD.");
+
+const monthSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}$/, 'Use mês no formato "AAAA-MM" (ex.: "2026-05").');
+
+const memberSchema = z.enum(["Paula", "Alcides", "Casal"]);
+const statusSchema = z.enum(["planned", "confirmed"]);
+const categoryTypeSchema = z.enum(["income", "expense"]);
+
+const READ_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+const DESTRUCTIVE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  openWorldHint: false,
+};
+
+function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): McpServer {
+  const server = new McpServer({
+    name: "lumen-financial-controller",
+    version: "1.1.0",
+  });
+
+  // --------------------------------------------------------------------------
+  // 1. Identity (1 tool)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "whoami",
+    {
+      title: "Quem está autenticado",
+      description:
+        "Retorna o usuário autenticado no Lumen (Alcides ou Paula), seu papel (admin/editor/viewer), a data atual no fuso de Brasília e contagem de contas e categorias ativas.",
+      inputSchema: z.object({}),
+      annotations: READ_ANNOTATIONS,
+    },
+    async () => {
+      try {
+        const state = await loadState(supabase, actor, { includeTransactions: false });
+        return okResult({
+          authenticated: true,
+          email: actor.email,
+          role: actor.role,
+          audit_signature: actor.actorLabel,
+          today_brasilia: getTodaySaoPaulo(),
+          accessible_active_accounts: state.accounts.filter((a) => a.is_active).length,
+          active_categories: state.categories.filter((c) => c.is_active).length,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 2. Read & Diagnostics (7 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "get_financial_summary",
+    {
+      title: "Resumo financeiro e projeção 30 dias",
+      description:
+        "Calcula saldo confirmado hoje, saldo consolidado hoje, saldo projetado em 30 dias, menor saldo futuro (margem de decisão), dias até próxima receita, pendências vencidas e saldo por conta acessível.",
+      inputSchema: z.object({
+        reference_date: isoDateSchema
+          .optional()
+          .describe("Data de referência AAAA-MM-DD. Padrão: hoje em Brasília."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async ({ reference_date }) => {
+      try {
+        const state = await loadState(supabase, actor);
+        return okResult(computeFinancialSummary(state, reference_date));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_accounts_and_categories",
+    {
+      title: "Listar contas e categorias",
+      description:
+        "Lista todas as contas acessíveis ao usuário (com saldo confirmado e consolidado hoje) e categorias cadastradas.",
+      inputSchema: z.object({
+        include_inactive: z
+          .boolean()
+          .optional()
+          .describe("Se true, inclui contas e categorias inativas. Padrão: false."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async ({ include_inactive }) => {
+      try {
+        const showInactive = include_inactive === true;
+        const state = await loadState(supabase, actor);
+        const todayStr = getTodaySaoPaulo();
+        const txPool = showInactive
+          ? state.allAccessibleActiveTransactions
+          : state.activeTransactions;
+
+        const accounts = state.accounts
+          .filter((a) => showInactive || a.is_active)
+          .map((acc) => {
+            const accTxs = txPool.filter(
+              (t) => t.account_id === acc.id && t.date <= todayStr,
+            );
+            const confirmedCents =
+              toCents(acc.initial_balance) +
+              accTxs
+                .filter((t) => t.status === "confirmed")
+                .reduce((s, t) => s + toCents(t.amount), 0);
+            const plannedCents = accTxs
+              .filter((t) => t.status === "planned")
+              .reduce((s, t) => s + toCents(t.amount), 0);
+            return {
+              id: acc.id,
+              name: acc.name,
+              is_active: acc.is_active,
+              initial_balance: acc.initial_balance,
+              confirmed_balance_today: fromCents(confirmedCents),
+              consolidated_balance_today: fromCents(confirmedCents + plannedCents),
+              is_private: acc.allowed_emails.length > 0,
+            };
+          });
+
+        const categories = state.categories
+          .filter((c) => showInactive || c.is_active)
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            type: c.type,
+            is_active: c.is_active,
+          }));
+
+        return okResult({ today: todayStr, accounts, categories });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "search_transactions",
+    {
+      title: "Buscar lançamentos com totais por categoria",
+      description:
+        "Busca lançamentos ativos (contas ativas e acessíveis) com filtros de período, conta, categoria, tipo (income/expense), status, membro e texto. Retorna total de receitas, despesas, saldo líquido e resumo agrupado por categoria.",
+      inputSchema: z.object({
+        start_date: isoDateSchema.optional().describe("Data inicial inclusive (AAAA-MM-DD)."),
+        end_date: isoDateSchema.optional().describe("Data final inclusive (AAAA-MM-DD)."),
+        account_id: z.string().optional().describe("Filtrar por ID da conta."),
+        account_name: z.string().optional().describe("Filtrar por nome parcial da conta."),
+        category_id: z.string().optional().describe("Filtrar por ID da categoria."),
+        category_name: z.string().optional().describe("Filtrar por nome parcial da categoria."),
+        type: categoryTypeSchema.optional().describe("Filtrar por 'income' (receitas) ou 'expense' (despesas)."),
+        status: statusSchema.optional().describe("Filtrar por 'planned' ou 'confirmed'."),
+        member: memberSchema.optional().describe("Filtrar por 'Paula', 'Alcides' ou 'Casal'."),
+        query: z.string().optional().describe("Texto parcial na descrição."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Máximo de lançamentos retornados (1 a 100). Padrão: 25."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        if (args.start_date) assertValidISODate(args.start_date, "start_date");
+        if (args.end_date) assertValidISODate(args.end_date, "end_date");
+
+        const state = await loadState(supabase, actor);
+        const accMap = new Map(state.accounts.map((a) => [a.id, a.name]));
+        const catMap = new Map(state.categories.map((c) => [c.id, c]));
+
+        let txs = [...state.activeTransactions];
+        if (args.start_date) txs = txs.filter((t) => t.date >= args.start_date!);
+        if (args.end_date) txs = txs.filter((t) => t.date <= args.end_date!);
+        if (args.account_id) txs = txs.filter((t) => t.account_id === args.account_id);
+        if (args.account_name) {
+          const needle = normalizeName(args.account_name);
+          txs = txs.filter((t) => normalizeName(accMap.get(t.account_id) || "").includes(needle));
+        }
+        if (args.category_id) txs = txs.filter((t) => t.category_id === args.category_id);
+        if (args.category_name) {
+          const needle = normalizeName(args.category_name);
+          txs = txs.filter((t) =>
+            normalizeName(catMap.get(t.category_id)?.name || "").includes(needle)
+          );
+        }
+        if (args.type === "income") txs = txs.filter((t) => t.amount > 0);
+        if (args.type === "expense") txs = txs.filter((t) => t.amount < 0);
+        if (args.status) txs = txs.filter((t) => t.status === args.status);
+        if (args.member) txs = txs.filter((t) => t.member === args.member);
+        if (args.query) {
+          const needle = normalizeName(args.query);
+          txs = txs.filter((t) => normalizeName(t.description).includes(needle));
+        }
+
+        txs.sort((a, b) => b.date.localeCompare(a.date) || b.updated_at.localeCompare(a.updated_at));
+
+        let incomeCents = 0;
+        let expenseCents = 0;
+        const catTotals = new Map<string, { category_name: string; count: number; cents: number }>();
+
+        for (const t of txs) {
+          const c = toCents(t.amount);
+          if (c > 0) incomeCents += c;
+          else if (c < 0) expenseCents += Math.abs(c);
+
+          const catName = catMap.get(t.category_id)?.name || "Sem Categoria";
+          const entry = catTotals.get(t.category_id) || {
+            category_name: catName,
+            count: 0,
+            cents: 0,
+          };
+          entry.count++;
+          entry.cents += c;
+          catTotals.set(t.category_id, entry);
+        }
+
+        const byCategory = Array.from(catTotals.values())
+          .map((e) => ({
+            category_name: e.category_name,
+            count: e.count,
+            total: fromCents(e.cents),
+          }))
+          .sort((a, b) => Math.abs(b.total) - Math.abs(a.total))
+          .slice(0, 20);
+
+        const cap = args.limit ?? 25;
+        const sliced = txs.slice(0, cap);
+
+        return okResult({
+          total_matched: txs.length,
+          returned: sliced.length,
+          has_more: txs.length > sliced.length,
+          total_income: fromCents(incomeCents),
+          total_expense: fromCents(expenseCents),
+          net_total: fromCents(incomeCents - expenseCents),
+          by_category: byCategory,
+          transactions: sliced.map((t) =>
+            formatTransactionCompact(t, {
+              account_name: accMap.get(t.account_id) || "Sem Conta",
+              category_name: catMap.get(t.category_id)?.name || "Sem Categoria",
+            })
+          ),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_pending_tasks",
+    {
+      title: "Listar pendências para confirmar",
+      description:
+        "Retorna lançamentos 'planned' vencidos até hoje (ou data informada) aguardando confirmação no Lumen.",
+      inputSchema: z.object({
+        up_to_date: isoDateSchema
+          .optional()
+          .describe("Data limite AAAA-MM-DD. Padrão: hoje em Brasília."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Máximo de pendências retornadas (1 a 100). Padrão: 30."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async ({ up_to_date, limit }) => {
+      try {
+        const refDate = up_to_date || getTodaySaoPaulo();
+        assertValidISODate(refDate, "up_to_date");
+
+        const state = await loadState(supabase, actor);
+        const accMap = new Map(state.accounts.map((a) => [a.id, a.name]));
+        const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
+
+        const pending = state.activeTransactions
+          .filter((t) => t.status === "planned" && t.date <= refDate)
+          .sort((a, b) => a.date.localeCompare(b.date));
+
+        const cap = limit ?? 30;
+        const sliced = pending.slice(0, cap);
+
+        return okResult({
+          reference_date: refDate,
+          total_count: pending.length,
+          returned: sliced.length,
+          has_more: pending.length > sliced.length,
+          net_total: fromCents(pending.reduce((s, t) => s + toCents(t.amount), 0)),
+          items: sliced.map((t) => ({
+            id: t.id,
+            date: t.date,
+            description: t.description,
+            amount: t.amount,
+            member: t.member,
+            account_name: accMap.get(t.account_id) || "Sem Conta",
+            category_name: catMap.get(t.category_id) || "Sem Categoria",
+          })),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_recurring_series",
+    {
+      title: "Listar faturas de cartão e séries recorrentes",
+      description:
+        "Lista faturas de cartão de crédito e lançamentos recorrentes agrupados pela chave canônica (series_key). Por padrão retorna apenas séries recorrentes (2+ meses ou categoria Cartão) sem expandir todos os meses; passe query e include_transactions: true para ver os meses de uma fatura específica.",
+      inputSchema: z.object({
+        query: z
+          .string()
+          .optional()
+          .describe("Filtro por nome da fatura/cartão, membro, categoria ou conta."),
+        only_recurring: z
+          .boolean()
+          .optional()
+          .describe("Se true (padrão), mostra apenas séries com 2+ meses ou categoria de cartão."),
+        include_transactions: z
+          .boolean()
+          .optional()
+          .describe("Se true, inclui os lançamentos mensais (limitados por transactions_limit). Padrão: false."),
+        transactions_limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(36)
+          .optional()
+          .describe("Máximo de meses por série quando include_transactions=true. Padrão: 12."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Máximo de séries retornadas (1 a 50). Padrão: 20."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async ({ query, only_recurring, include_transactions, transactions_limit, limit }) => {
+      try {
+        const state = await loadState(supabase, actor);
+        let series = buildRecurringSeries(state);
+
+        if (only_recurring !== false) {
+          series = series.filter(
+            (s) => s.count >= 2 || normalizeName(s.category_name).includes("cartao"),
+          );
+        }
+        if (query) {
+          const needle = normalizeName(query);
+          series = series.filter(
+            (s) =>
+              normalizeName(s.description).includes(needle) ||
+              normalizeName(s.member).includes(needle) ||
+              normalizeName(s.category_name).includes(needle) ||
+              normalizeName(s.account_name).includes(needle),
+          );
+        }
+
+        const cap = limit ?? 20;
+        const txCap = transactions_limit ?? 12;
+        const showTxs = include_transactions === true;
+        const todayMonth = getTodaySaoPaulo().slice(0, 7);
+        const sliced = series.slice(0, cap);
+
+        return okResult({
+          total_matched: series.length,
+          returned: sliced.length,
+          has_more: series.length > sliced.length,
+          series: sliced.map((s) => {
+            let selectedTxs = s.transactions;
+            if (showTxs && selectedTxs.length > txCap) {
+              // Prioritize recent past (last 2 months) + upcoming months
+              const upcomingIdx = selectedTxs.findIndex((t) => t.date.slice(0, 7) >= todayMonth);
+              const startIdx = upcomingIdx === -1
+                ? Math.max(0, selectedTxs.length - txCap)
+                : Math.max(0, upcomingIdx - 2);
+              selectedTxs = selectedTxs.slice(startIdx, startIdx + txCap);
+            }
+            return {
+              series_key: s.key,
+              description: s.description,
+              member: s.member,
+              category_id: s.category_id,
+              category_name: s.category_name,
+              account_id: s.account_id,
+              account_name: s.account_name,
+              type: s.type,
+              typical_day: s.typical_day,
+              months_count: s.count,
+              future_planned_count: s.future_planned_count,
+              last_amount: s.last_amount,
+              last_date: s.last_date,
+              ...(showTxs
+                ? {
+                  transactions_truncated: s.transactions.length > selectedTxs.length,
+                  transactions: selectedTxs.map((t) => ({
+                    id: t.id,
+                    date: t.date,
+                    amount: t.amount,
+                    status: t.status,
+                  })),
+                }
+                : {}),
+            };
+          }),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_scenarios",
+    {
+      title: "Listar cenários de simulação",
+      description:
+        "Lista os cenários financeiros cadastrados e seus itens (respeitando privacidade de contas) com impacto líquido estimado.",
+      inputSchema: z.object({
+        scenario_id: z
+          .string()
+          .optional()
+          .describe("Opcional: ID de um cenário específico para ver detalhes completos."),
+        include_archived: z
+          .boolean()
+          .optional()
+          .describe("Se true, inclui cenários arquivados. Padrão: false."),
+        include_items: z
+          .boolean()
+          .optional()
+          .describe("Se true, inclui lista de itens de cada cenário. Padrão: true se scenario_id informado, senão false."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Máximo de cenários retornados. Padrão: 20."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async ({ scenario_id, include_archived, include_items, limit }) => {
+      try {
+        const state = await loadState(supabase, actor, {
+          includeTransactions: false,
+          includeScenarios: true,
+        });
+        const showArchived = include_archived === true;
+        const showItems = include_items ?? Boolean(scenario_id);
+
+        let scenarios = state.scenarios.filter((s) => showArchived || !s.archived_at);
+        if (scenario_id) {
+          scenarios = scenarios.filter((s) => s.id === scenario_id);
+        }
+
+        const cap = limit ?? 20;
+        const sliced = scenarios.slice(0, cap);
+
+        return okResult({
+          total_matched: scenarios.length,
+          returned: sliced.length,
+          has_more: scenarios.length > sliced.length,
+          scenarios: sliced.map((scen) => {
+            const items = state.scenarioItems.filter((i) => i.scenario_id === scen.id);
+            const draftNetCents = items
+              .filter((i) => i.status === "draft")
+              .reduce(
+                (sum, i) => sum + (i.type === "income" ? toCents(i.amount) : -toCents(i.amount)),
+                0,
+              );
+            const totalNetCents = items.reduce(
+              (sum, i) => sum + (i.type === "income" ? toCents(i.amount) : -toCents(i.amount)),
+              0,
+            );
+            const maxItems = scenario_id ? 100 : 25;
+            return {
+              id: scen.id,
+              name: scen.name,
+              description: scen.description,
+              archived_at: scen.archived_at,
+              items_count: items.length,
+              draft_net_impact: fromCents(draftNetCents),
+              total_net_impact: fromCents(totalNetCents),
+              ...(showItems
+                ? {
+                  items_truncated: items.length > maxItems,
+                  items: items.slice(0, maxItems).map((it) => ({
+                    id: it.id,
+                    type: it.type,
+                    amount: it.amount,
+                    description: it.description,
+                    date: it.date,
+                    status: it.status,
+                    member: it.member,
+                    account_id: it.account_id,
+                    category_id: it.category_id,
+                    materialized_transaction_id: it.materialized_transaction_id,
+                  })),
+                }
+                : {}),
+            };
+          }),
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_transaction_history",
+    {
+      title: "Consultar histórico de versões ou lixeira",
+      description:
+        "Mostra toda a trilha de auditoria versionada (v1..vN) de um lançamento específico (via transaction_id) OU lista lançamentos na Lixeira (via list_trash: true) prontos para restaurar.",
+      inputSchema: z.object({
+        transaction_id: z
+          .string()
+          .optional()
+          .describe("ID do lançamento para consultar histórico de versões."),
+        list_trash: z
+          .boolean()
+          .optional()
+          .describe("Se true, lista os lançamentos recentemente enviados para a Lixeira."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Limite de itens ao listar a lixeira (1 a 50). Padrão: 20."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await getTransactionHistoryOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 3. Write — Transactions (5 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "create_transaction",
+    {
+      title: "Criar lançamento",
+      description:
+        "Cria um novo lançamento (v1) no Lumen. Aceita conta e categoria por ID ou nome. Informe o valor positivo em reais; o sinal (+ receita / - despesa) é aplicado automaticamente conforme o tipo da categoria.",
+      inputSchema: z.object({
+        description: z.string().min(1).max(200).describe("Descrição do lançamento."),
+        amount: z
+          .number()
+          .describe("Valor em reais (informe positivo; o sinal +/- é aplicado automaticamente conforme a categoria)."),
+        date: isoDateSchema.describe("Data AAAA-MM-DD."),
+        account_id: z.string().optional().describe("ID da conta (opcional se informar account_name)."),
+        account_name: z.string().optional().describe("Nome da conta (opcional se informar account_id)."),
+        category_id: z.string().optional().describe("ID da categoria (opcional se informar category_name)."),
+        category_name: z.string().optional().describe("Nome da categoria (opcional se informar category_id)."),
+        category_type: categoryTypeSchema
+          .optional()
+          .describe("Opcional: 'income' ou 'expense' para desambiguar categorias homônimas."),
+        status: statusSchema
+          .optional()
+          .describe("Opcional: 'planned' ou 'confirmed'. Padrão: confirmed se <= hoje, senão planned."),
+        member: memberSchema.optional().describe("Responsável: 'Paula', 'Alcides' ou 'Casal'. Padrão: 'Casal'."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await createTransactionOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "update_transaction",
+    {
+      title: "Editar lançamento (versionado)",
+      description:
+        "Edita um lançamento ativo criando nova versão append-only (100% auditável e atômica). Bloqueia lançamentos 'confirmed' a menos que allow_confirmed: true seja enviado explicitamente.",
+      inputSchema: z.object({
+        transaction_id: z.string().min(1).describe("ID do lançamento a editar."),
+        description: z.string().min(1).max(200).optional().describe("Nova descrição."),
+        amount: z
+          .number()
+          .optional()
+          .describe("Novo valor em reais (informe positivo; sinal +/- segue a categoria)."),
+        date: isoDateSchema.optional().describe("Nova data AAAA-MM-DD."),
+        account_id: z.string().optional().describe("Novo ID da conta."),
+        account_name: z.string().optional().describe("Novo nome da conta."),
+        category_id: z.string().optional().describe("Novo ID da categoria."),
+        category_name: z.string().optional().describe("Novo nome da categoria."),
+        category_type: categoryTypeSchema
+          .optional()
+          .describe("Opcional para desambiguar categorias homônimas."),
+        status: statusSchema.optional().describe("Novo status ('planned' ou 'confirmed')."),
+        member: memberSchema.optional().describe("Novo responsável ('Paula', 'Alcides' ou 'Casal')."),
+        allow_confirmed: z
+          .boolean()
+          .optional()
+          .describe("Padrão: false. Defina true somente após o usuário confirmar edição em item já realizado."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await updateTransactionOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "confirm_transaction",
+    {
+      title: "Confirmar lançamento planejado",
+      description:
+        "Muda um lançamento 'planned' para 'confirmed', permitindo ajustar valor final e data real, criando nova versão no histórico.",
+      inputSchema: z.object({
+        transaction_id: z.string().min(1).describe("ID do lançamento planejado."),
+        final_amount: z
+          .number()
+          .optional()
+          .describe("Valor final opcional em reais (informe positivo; preserva o sinal do lançamento)."),
+        final_date: isoDateSchema.optional().describe("Data real de efetivação (AAAA-MM-DD)."),
+        description: z.string().min(1).max(200).optional().describe("Nova descrição opcional."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await confirmTransactionOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "soft_delete_transaction",
+    {
+      title: "Enviar lançamento para lixeira",
+      description:
+        "Envia um lançamento para a Lixeira do Lumen (soft-delete append-only, restaurável via restore_transaction ou no app). Nunca faz exclusão física. Bloqueia itens 'confirmed' sem allow_confirmed: true.",
+      inputSchema: z.object({
+        transaction_id: z.string().min(1).describe("ID do lançamento a mover para a lixeira."),
+        allow_confirmed: z
+          .boolean()
+          .optional()
+          .describe("Padrão: false. Exige confirmação explícita do usuário para itens já realizados."),
+      }),
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await softDeleteTransactionOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "restore_transaction",
+    {
+      title: "Restaurar lançamento da lixeira",
+      description:
+        "Restaura um lançamento que foi enviado para a Lixeira criando nova versão ativa no histórico.",
+      inputSchema: z.object({
+        transaction_id: z.string().min(1).describe("ID do lançamento na lixeira (consulte com get_transaction_history list_trash: true)."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await restoreTransactionOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 4. Write — Recurring Batch & Installments Nx (2 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "update_recurring_batch",
+    {
+      title: "Atualizar faturas/recorrentes em lote (ACID)",
+      description:
+        "Atualiza múltiplos meses de uma fatura/recorrente e/ou cria meses faltantes numa única transação atômica ACID. Respeita a trava de meses confirmados.",
+      inputSchema: z.object({
+        updates: z
+          .array(
+            z.object({
+              transaction_id: z.string().min(1).describe("ID do lançamento mensal existente."),
+              amount: z
+                .number()
+                .optional()
+                .describe("Novo valor em reais (positivo; preserva o sinal da série)."),
+              date: isoDateSchema.optional().describe("Nova data AAAA-MM-DD."),
+              allow_confirmed: z.boolean().optional().describe("Padrão: false."),
+            }),
+          )
+          .optional()
+          .describe("Lista de meses existentes a atualizar."),
+        creations: z
+          .array(
+            z.object({
+              description: z.string().min(1).max(200).describe("Descrição da fatura/recorrente."),
+              amount: z
+                .number()
+                .describe("Valor em reais (positivo; sinal +/- aplicado pela categoria)."),
+              date: isoDateSchema.describe("Data AAAA-MM-DD."),
+              account_id: z.string().optional(),
+              account_name: z.string().optional(),
+              category_id: z.string().optional(),
+              category_name: z.string().optional(),
+              category_type: categoryTypeSchema.optional(),
+              status: statusSchema.optional().describe("Padrão: 'planned'."),
+              member: memberSchema.optional().describe("Padrão: 'Casal'."),
+            }),
+          )
+          .optional()
+          .describe("Lista de novos meses faltantes a criar."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await updateRecurringBatchOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "plan_or_apply_installments",
+    {
+      title: "Simular ou lançar compra parcelada em Nx",
+      description:
+        "Soma parcelas de uma compra em Nx nas faturas mensais existentes de um cartão/série e cria meses futuros faltantes atomicamente (meses novos com data <= hoje nascem 'confirmed'; futuros nascem 'planned'). Usa dry_run: true por padrão para mostrar a prévia mês a mês antes de gravar (dry_run: false).",
+      inputSchema: z.object({
+        series_key: z
+          .string()
+          .optional()
+          .describe("Chave retornada por list_recurring_series (recomendado para cartões existentes)."),
+        description: z.string().optional().describe("Descrição do cartão/série (usado se não passar series_key)."),
+        account_id: z.string().optional().describe("ID da conta (se não usar series_key)."),
+        account_name: z.string().optional().describe("Nome da conta (se não usar series_key)."),
+        category_id: z.string().optional().describe("ID da categoria (se não usar series_key)."),
+        category_name: z.string().optional().describe("Nome da categoria (se não usar series_key)."),
+        category_type: categoryTypeSchema.optional().describe("Opcional para desambiguar categorias homônimas."),
+        member: memberSchema.optional().describe("Responsável. Padrão: 'Casal'."),
+        input_mode: z
+          .enum(["installment", "total"])
+          .describe("'installment' = valor de cada parcela; 'total' = valor total dividido em Nx em centavos exatos."),
+        amount: z.number().positive("Informe um valor positivo (> 0).").describe("Valor positivo em reais."),
+        installments: z.number().int().min(1).max(60).describe("Número de parcelas (1 a 60)."),
+        start_month: monthSchema.describe('Mês da 1ª parcela no formato "AAAA-MM" (ex.: "2026-05").'),
+        due_day: z
+          .number()
+          .int()
+          .min(1)
+          .max(31)
+          .optional()
+          .describe("Dia de vencimento (1 a 31). Padrão: dia típico da série."),
+        allow_confirmed: z
+          .boolean()
+          .optional()
+          .describe("Padrão: false. Permite somar em meses já confirmados após confirmação do usuário."),
+        dry_run: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true (apenas simula mês a mês). Envie false após confirmação para gravar."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await planOrApplyInstallmentsOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 5. Write — Bank Balance Reconciliation (1 tool)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "reconcile_account_balance",
+    {
+      title: "Conciliar saldo bancário (grão diário)",
+      description:
+        "Compara o saldo real informado no banco com o saldo confirmado no Lumen até a data alvo. Com dry_run: true (padrão) exibe a diferença exata e pendências vencidas; com dry_run: false grava um lançamento 'Ajuste de Conciliação' confirmado.",
+      inputSchema: z.object({
+        account_id: z.string().optional().describe("ID da conta."),
+        account_name: z.string().optional().describe("Nome da conta."),
+        real_balance: z.number().describe("Saldo real atual da conta bancária (em reais)."),
+        target_date: isoDateSchema
+          .optional()
+          .describe("Data de referência AAAA-MM-DD. Padrão: hoje em Brasília."),
+        note: z.string().max(140).optional().describe("Observação opcional para a descrição do ajuste."),
+        member: memberSchema.optional().describe("Responsável do ajuste. Padrão: 'Casal'."),
+        dry_run: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true (prévia sem gravar). Envie false após confirmação para aplicar."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await reconcileAccountBalanceOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 6. Write — Accounts, Categories & Scenarios (5 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "manage_account",
+    {
+      title: "Criar ou editar conta",
+      description:
+        "Cria uma nova conta ou edita nome, saldo inicial ou status ativo (bloqueia desativação se houver lançamentos ativos). Alteração de privacidade (allowed_emails) é restrita a administradores.",
+      inputSchema: z.object({
+        action: z.enum(["create", "update"]).describe("'create' para nova conta ou 'update' para editar."),
+        account_id: z.string().optional().describe("Para update: ID da conta a editar."),
+        account_name: z.string().optional().describe("Para update: nome atual da conta a localizar."),
+        name: z.string().min(1).max(120).optional().describe("Nome da conta a criar ou novo nome no update."),
+        initial_balance: z.number().optional().describe("Saldo inicial em reais."),
+        is_active: z.boolean().optional().describe("Para update: ativa/desativa a conta."),
+        allowed_emails: z
+          .array(z.email())
+          .optional()
+          .describe("Restrito a admin: lista de e-mails autorizados (vazio = compartilhada)."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await manageAccountOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "manage_category",
+    {
+      title: "Criar ou editar categoria",
+      description:
+        "Cria uma categoria ('income' ou 'expense') ou atualiza nome/status ativo (bloqueia desativação se em uso; não altera tipo de categoria existente).",
+      inputSchema: z.object({
+        action: z.enum(["create", "update"]).describe("'create' ou 'update'."),
+        category_id: z.string().optional().describe("Para update: ID da categoria."),
+        category_name: z.string().optional().describe("Para update: nome atual da categoria a localizar."),
+        name: z.string().min(1).max(120).optional().describe("Nome da categoria a criar ou novo nome no update."),
+        type: categoryTypeSchema.optional().describe("Obrigatório em create ('income' ou 'expense'); opcional em update para desambiguar."),
+        is_active: z.boolean().optional().describe("Para update: ativa/desativa a categoria."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await manageCategoryOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "manage_scenario",
+    {
+      title: "Criar, editar ou arquivar cenário",
+      description: "Cria, edita nome/descrição, arquiva ou desarquiva um cenário de simulação financeira.",
+      inputSchema: z.object({
+        action: z
+          .enum(["create", "update", "archive", "unarchive"])
+          .describe("Ação sobre o cenário."),
+        scenario_id: z.string().optional().describe("Obrigatório para update, archive e unarchive."),
+        name: z.string().min(1).max(120).optional().describe("Nome do cenário."),
+        description: z.string().max(400).optional().describe("Descrição opcional do cenário."),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await manageScenarioOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "manage_scenario_item",
+    {
+      title: "Adicionar, editar ou remover item de cenário",
+      description:
+        "Adiciona, edita ou remove (ação destrutiva) itens em rascunho ('draft') dentro de um cenário ativo. Itens já materializados não podem ser alterados ou removidos.",
+      inputSchema: z.object({
+        action: z.enum(["add", "update", "delete"]).describe("'add', 'update' ou 'delete' (remove rascunho)."),
+        scenario_id: z.string().optional().describe("Obrigatório em 'add'; recomendado em 'update'/'delete'."),
+        item_id: z.string().optional().describe("Obrigatório em 'update' e 'delete'."),
+        type: categoryTypeSchema
+          .optional()
+          .describe("'expense' ou 'income' (inferido da categoria se omitido em 'add')."),
+        amount: z.number().positive().optional().describe("Valor positivo em reais (> 0)."),
+        description: z.string().min(1).max(200).optional().describe("Descrição do item simulado."),
+        date: isoDateSchema.optional().describe("Data prevista AAAA-MM-DD."),
+        account_id: z.string().optional(),
+        account_name: z.string().optional(),
+        category_id: z.string().optional(),
+        category_name: z.string().optional(),
+        member: memberSchema.optional().describe("Responsável. Padrão: 'Casal'."),
+      }),
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await manageScenarioItemOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "promote_scenario_items",
+    {
+      title: "Materializar itens de cenário no fluxo real (ACID)",
+      description:
+        "Promove itens em rascunho ('draft') de um cenário ativo para lançamentos reais no fluxo de caixa (itens <= hoje nascem 'confirmed'; futuros nascem 'planned'), preservando valor_orcado e data_orcada em transação atômica ACID.",
+      inputSchema: z.object({
+        scenario_id: z.string().min(1).describe("ID do cenário ativo."),
+        item_ids: z.array(z.string().min(1)).min(1).max(100).describe("IDs dos itens rascunho a materializar."),
+        default_account_id: z.string().optional().describe("Conta padrão para itens sem conta."),
+        default_account_name: z.string().optional(),
+        default_category_id: z.string().optional().describe("Categoria padrão para itens sem categoria."),
+        default_category_name: z.string().optional(),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await promoteScenarioItemsOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  return server;
+}
+
+Deno.serve(async (req: Request): Promise<Response> => {
+  // 1. CORS preflight
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  // 2. Authenticate Bearer token BEFORE buffering body or exposing MCP capabilities
+  let supabase: SupabaseClient;
+  let actor: ActorContext | null;
+  try {
+    supabase = getServiceSupabaseClient();
+    actor = await authenticateRequest(req, supabase);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Erro interno de autenticação.";
+    console.error("[lumen-mcp] auth error:", msg);
+    return jsonResponse({ error: "Erro interno ao validar credenciais." }, 500);
+  }
+
+  if (!actor) {
+    return withCors(
+      new Response(
+        JSON.stringify({
+          error: "Unauthorized",
+          message: "Informe um Bearer Token válido no header Authorization.",
+        }),
+        {
+          status: 401,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "WWW-Authenticate": 'Bearer realm="lumen-mcp"',
+          },
+        },
+      ),
+    );
+  }
+
+  // 3. Enforce streaming payload size cap (handles both Content-Length and chunked encoding)
+  let bounded: Request | Response;
+  try {
+    bounded = await readBoundedRequest(req);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[lumen-mcp] body read error:", msg);
+    return jsonResponse({ error: "Falha ao ler o corpo da requisição." }, 400);
+  }
+  if (bounded instanceof Response) {
+    return bounded;
+  }
+
+  // 4. Stateless per-request MCP Streamable HTTP handler
+  try {
+    const handler = createMcpHandler(
+      () => buildLumenMcpServer(actor!, supabase),
+      {
+        onerror: (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error("[lumen-mcp] MCP handler error:", msg);
+        },
+      },
+    );
+    const response = await handler.fetch(bounded);
+    return withCors(response);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[lumen-mcp] unhandled MCP error:", msg);
+    return jsonResponse({ error: "Erro interno no servidor MCP." }, 500);
+  }
+});

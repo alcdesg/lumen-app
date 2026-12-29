@@ -330,6 +330,231 @@ revoke all on function public.rollback_import_batch(text, text) from public;
 revoke all on function public.rollback_import_batch(text, text) from anon;
 grant execute on function public.rollback_import_batch(text, text) to authenticated;
 
+-- Service-role-only ACID RPCs used by lumen-mcp Edge Function
+create or replace function public.mcp_commit_transaction_batch(
+  p_updates jsonb,
+  p_creations jsonb,
+  p_actor_label text,
+  p_user_id uuid
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_upd jsonb;
+  v_cr jsonb;
+  v_latest public.transactions%rowtype;
+  v_inserted public.transactions%rowtype;
+  v_tx_id text;
+  v_expected_version integer;
+  v_allow_confirmed boolean;
+  v_is_restore boolean;
+  v_next_deleted boolean;
+  v_next_active boolean;
+  v_next_version integer;
+  v_updated_rows jsonb := '[]'::jsonb;
+  v_created_rows jsonb := '[]'::jsonb;
+begin
+  if current_user not in ('service_role', 'postgres') then
+    raise exception 'Permissão negada: função restrita ao serviço interno.'
+      using errcode = '42501';
+  end if;
+
+  for v_upd in
+    select value from jsonb_array_elements(coalesce(p_updates, '[]'::jsonb))
+  loop
+    v_tx_id := v_upd ->> 'id';
+    v_expected_version := (v_upd ->> 'expected_version')::integer;
+    v_allow_confirmed := coalesce((v_upd ->> 'allow_confirmed')::boolean, false);
+    v_is_restore := coalesce((v_upd ->> 'is_restore')::boolean, false);
+
+    select * into v_latest
+    from public.transactions
+    where id = v_tx_id
+    order by version desc
+    limit 1
+    for update;
+
+    if not found then
+      raise exception 'CONFLICT: Transação % não encontrada.', v_tx_id;
+    end if;
+    if v_latest.version <> v_expected_version then
+      raise exception 'CONFLICT: Transação % foi alterada concorrentemente (esperada v%, atual v%). Recarregue e tente novamente.',
+        v_tx_id, v_expected_version, v_latest.version;
+    end if;
+    if v_latest.replaced_by_version is not null then
+      raise exception 'CONFLICT: Transação % (v%) já foi substituída.', v_tx_id, v_latest.version;
+    end if;
+
+    if v_is_restore then
+      if not v_latest.is_deleted then
+        raise exception 'CONFLICT: Transação % não está na lixeira.', v_tx_id;
+      end if;
+    else
+      if not v_latest.is_active or v_latest.is_deleted then
+        raise exception 'CONFLICT: Transação % não está mais ativa.', v_tx_id;
+      end if;
+      if v_latest.status = 'confirmed' and not v_allow_confirmed then
+        raise exception 'CONFLICT: Transação % já está confirmada e exige allow_confirmed: true.', v_tx_id;
+      end if;
+    end if;
+
+    v_next_version := v_latest.version + 1;
+    v_next_deleted := coalesce((v_upd ->> 'is_deleted')::boolean, false);
+    v_next_active := case when v_next_deleted then false else coalesce((v_upd ->> 'is_active')::boolean, true) end;
+
+    update public.transactions
+    set is_active = false,
+        replaced_by_version = v_next_version,
+        updated_at = v_now
+    where id = v_latest.id and version = v_latest.version;
+
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    )
+    values (
+      v_latest.id, v_next_version,
+      coalesce(v_upd ->> 'account_id', v_latest.account_id),
+      coalesce(v_upd ->> 'category_id', v_latest.category_id),
+      coalesce(v_upd ->> 'description', v_latest.description),
+      coalesce((v_upd ->> 'amount')::numeric, v_latest.amount),
+      coalesce(v_upd ->> 'date', v_latest.date),
+      coalesce(v_upd ->> 'status', v_latest.status),
+      v_next_active, v_next_deleted, v_latest.parent_id, v_latest.import_batch_id, null,
+      coalesce(v_upd ->> 'member', v_latest.member),
+      v_latest.created_at, v_now, p_actor_label, coalesce(v_latest.user_id, p_user_id)
+    )
+    returning * into v_inserted;
+
+    v_updated_rows := v_updated_rows || jsonb_build_array(to_jsonb(v_inserted));
+  end loop;
+
+  for v_cr in
+    select value from jsonb_array_elements(coalesce(p_creations, '[]'::jsonb))
+  loop
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    )
+    values (
+      v_cr ->> 'id', 1, v_cr ->> 'account_id', v_cr ->> 'category_id',
+      v_cr ->> 'description', (v_cr ->> 'amount')::numeric, v_cr ->> 'date',
+      v_cr ->> 'status', true, false, null, null, null,
+      coalesce(v_cr ->> 'member', 'Casal'), v_now, v_now, p_actor_label, p_user_id
+    )
+    returning * into v_inserted;
+
+    v_created_rows := v_created_rows || jsonb_build_array(to_jsonb(v_inserted));
+  end loop;
+
+  return jsonb_build_object('updated', v_updated_rows, 'created', v_created_rows);
+end;
+$$;
+
+revoke all on function public.mcp_commit_transaction_batch(jsonb, jsonb, text, uuid) from public;
+revoke all on function public.mcp_commit_transaction_batch(jsonb, jsonb, text, uuid) from anon;
+revoke all on function public.mcp_commit_transaction_batch(jsonb, jsonb, text, uuid) from authenticated;
+grant execute on function public.mcp_commit_transaction_batch(jsonb, jsonb, text, uuid) to service_role;
+
+create or replace function public.mcp_promote_scenario_items(
+  p_scenario_id text,
+  p_items jsonb,
+  p_actor_label text,
+  p_user_id uuid
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_scen public.scenarios%rowtype;
+  v_entry jsonb;
+  v_item public.scenario_items%rowtype;
+  v_tx public.transactions%rowtype;
+  v_promoted jsonb := '[]'::jsonb;
+begin
+  if current_user not in ('service_role', 'postgres') then
+    raise exception 'Permissão negada: função restrita ao serviço interno.'
+      using errcode = '42501';
+  end if;
+
+  select * into v_scen from public.scenarios where id = p_scenario_id for update;
+  if not found then
+    raise exception 'CONFLICT: Cenário % não encontrado.', p_scenario_id;
+  end if;
+  if v_scen.archived_at is not null then
+    raise exception 'CONFLICT: Não é possível promover itens de um cenário arquivado.';
+  end if;
+
+  for v_entry in
+    select value from jsonb_array_elements(coalesce(p_items, '[]'::jsonb))
+  loop
+    select * into v_item
+    from public.scenario_items
+    where id = (v_entry ->> 'item_id') and scenario_id = p_scenario_id
+    for update;
+
+    if not found then
+      raise exception 'CONFLICT: Item % não encontrado no cenário.', (v_entry ->> 'item_id');
+    end if;
+    if v_item.status <> 'draft' then
+      raise exception 'CONFLICT: Item "%" já foi materializado anteriormente.', v_item.description;
+    end if;
+
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    )
+    values (
+      v_entry ->> 'tx_id', 1, v_entry ->> 'account_id', v_entry ->> 'category_id',
+      v_item.description,
+      case when v_item.type = 'income' then abs(v_item.amount) else -abs(v_item.amount) end,
+      v_item.date,
+      v_entry ->> 'tx_status', true, false, null, null, null,
+      coalesce(v_entry ->> 'member', 'Casal'), v_now, v_now, p_actor_label, p_user_id
+    )
+    returning * into v_tx;
+
+    update public.scenario_items
+    set status = 'materialized',
+        materialized_transaction_id = v_tx.id,
+        valor_orcado = v_item.amount,
+        data_orcada = v_item.date,
+        account_id = v_tx.account_id,
+        category_id = v_tx.category_id,
+        updated_at = v_now
+    where id = v_item.id;
+
+    v_promoted := v_promoted || jsonb_build_array(
+      jsonb_build_object(
+        'scenario_item_id', v_item.id,
+        'transaction_id', v_tx.id,
+        'description', v_tx.description,
+        'amount', v_tx.amount,
+        'date', v_tx.date,
+        'status', v_tx.status
+      )
+    );
+  end loop;
+
+  return jsonb_build_object('promoted', v_promoted);
+end;
+$$;
+
+revoke all on function public.mcp_promote_scenario_items(text, jsonb, text, uuid) from public;
+revoke all on function public.mcp_promote_scenario_items(text, jsonb, text, uuid) from anon;
+revoke all on function public.mcp_promote_scenario_items(text, jsonb, text, uuid) from authenticated;
+grant execute on function public.mcp_promote_scenario_items(text, jsonb, text, uuid) to service_role;
+
 -- ====================================================================
 -- 4. ROW LEVEL SECURITY (RLS) POLICIES
 -- ====================================================================
@@ -516,20 +741,50 @@ create policy "scenarios_delete_editors" on public.scenarios
 
 create policy "scenario_items_select_authenticated" on public.scenario_items
   for select to authenticated
-  using ((select auth.uid()) is not null);
+  using (
+    (select auth.uid()) is not null
+    and (
+      account_id is null
+      or exists (select 1 from public.accounts a where a.id = scenario_items.account_id)
+    )
+  );
 
 create policy "scenario_items_insert_editors" on public.scenario_items
   for insert to authenticated
-  with check ((select private.current_user_role()) in ('admin', 'editor'));
+  with check (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and (
+      account_id is null
+      or exists (select 1 from public.accounts a where a.id = scenario_items.account_id)
+    )
+  );
 
 create policy "scenario_items_update_editors" on public.scenario_items
   for update to authenticated
-  using ((select private.current_user_role()) in ('admin', 'editor'))
-  with check ((select private.current_user_role()) in ('admin', 'editor'));
+  using (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and (
+      account_id is null
+      or exists (select 1 from public.accounts a where a.id = scenario_items.account_id)
+    )
+  )
+  with check (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and (
+      account_id is null
+      or exists (select 1 from public.accounts a where a.id = scenario_items.account_id)
+    )
+  );
 
 create policy "scenario_items_delete_editors" on public.scenario_items
   for delete to authenticated
-  using ((select private.current_user_role()) in ('admin', 'editor'));
+  using (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and (
+      account_id is null
+      or exists (select 1 from public.accounts a where a.id = scenario_items.account_id)
+    )
+  );
 
 -- ====================================================================
 -- 5. REALTIME & INDEXES
