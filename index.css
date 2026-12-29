@@ -2932,6 +2932,21 @@ body.light-theme .mockup-header {
   overflow-y: auto;
 }
 
+/* Native Transfer toggle & badge styling */
+.toggle-btn.active-transfer {
+  background-color: rgba(110, 68, 255, 0.18);
+  color: var(--accent-secondary);
+  border: 1px solid var(--accent-primary);
+  font-weight: 700;
+}
+
+.badge-transfer {
+  background-color: rgba(110, 68, 255, 0.14);
+  color: var(--accent-secondary);
+  border: 1px solid rgba(110, 68, 255, 0.30);
+  font-weight: 600;
+}
+
 
 
 

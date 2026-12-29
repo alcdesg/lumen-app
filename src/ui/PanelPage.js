@@ -81,11 +81,20 @@ class PanelPage {
       `;
     }
 
-    // 4. Render Recent Transactions List (only up to today)
-    const sortedTxs = [...activeTxs]
+    // 4. Render Recent Transactions List (only up to today, grouping paired transfers into 1 clean row)
+    const rawRecent = [...activeTxs]
       .filter(t => t.date <= today)
-      .sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at))
-      .slice(0, 5);
+      .sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at));
+    const seenRecentTransfers = new Set();
+    const sortedTxs = [];
+    for (const t of rawRecent) {
+      if (t.transfer_group_id) {
+        if (seenRecentTransfers.has(t.transfer_group_id)) continue;
+        seenRecentTransfers.add(t.transfer_group_id);
+      }
+      sortedTxs.push(t);
+      if (sortedTxs.length >= 5) break;
+    }
 
     let txsHtml = '';
     if (sortedTxs.length === 0) {
@@ -99,12 +108,39 @@ class PanelPage {
     } else {
       txsHtml = `<div class="tx-list">`;
       sortedTxs.forEach(t => {
+        const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
+        const formattedDate = t.date.split('-').reverse().slice(0, 2).join('/'); // dd/mm
+
+        if (t.transfer_group_id) {
+          const pair = app.getTransferPair(t.transfer_group_id);
+          const srcAcc = pair && pair.outgoing ? (app.accounts.find(a => a.id === pair.outgoing.account_id) || { name: 'Origem' }) : null;
+          const dstAcc = pair && pair.incoming ? (app.accounts.find(a => a.id === pair.incoming.account_id) || { name: 'Destino' }) : null;
+          const routeLabel = (srcAcc && dstAcc)
+            ? `${srcAcc.name} → ${dstAcc.name}`
+            : ((app.accounts.find(a => a.id === t.account_id) || { name: 'Conta' }).name);
+          txsHtml += `
+            <div class="tx-row-item">
+              <div class="tx-item-info">
+                <div class="tx-item-desc">${escapeHtml(t.description)}</div>
+                <div class="tx-item-meta">
+                  <span>${formattedDate}</span>
+                  <span class="account-tag">${escapeHtml(routeLabel)}</span>
+                  <span class="badge badge-transfer">⇄ Transferência</span>
+                  <span class="badge badge-${t.status}">${t.status === 'confirmed' ? 'Realizado' : 'Previsto'}</span>
+                </div>
+              </div>
+              <div class="tx-item-amount" style="color: var(--accent-secondary);">
+                ⇄ ${formattedAmount}
+              </div>
+            </div>
+          `;
+          return;
+        }
+
         const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
         const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
-        const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
         const amountClass = t.amount > 0 ? 'amount-in' : 'amount-out';
         const sign = t.amount > 0 ? '+' : '-';
-        const formattedDate = t.date.split('-').reverse().slice(0, 2).join('/'); // dd/mm
         
         txsHtml += `
           <div class="tx-row-item">
@@ -172,8 +208,8 @@ class PanelPage {
       accountsHtml += `</div>`;
     }
 
-    // 6. Calculate future flows (date > today and <= endDate) per member (supports dynamic members)
-    const futureTxs = activeTxs.filter(t => t.date > today && t.date <= endDate);
+    // 6. Calculate future flows (date > today and <= endDate) per member (excluding internal transfers)
+    const futureTxs = activeTxs.filter(t => t.date > today && t.date <= endDate && !t.transfer_group_id);
     const memberFlows = new Map([
       ['Paula', { income: 0, expense: 0, color: 'hsl(320, 80%, 60%)', label: 'Paula' }],
       ['Alcides', { income: 0, expense: 0, color: 'hsl(200, 85%, 55%)', label: 'Alcides' }],
@@ -204,8 +240,10 @@ class PanelPage {
       `;
     }).join('');
 
-    // Calculate overdue tasks to show disclaimer
-    const pendingTxsCount = app.getPendingPlannedTransactions(today).length;
+    // Calculate overdue tasks (deduplicating linked transfers) to show disclaimer
+    const pendingTxsCount = typeof app.getPendingTasksDisplayCount === 'function'
+      ? app.getPendingTasksDisplayCount(today)
+      : app.getPendingPlannedTransactions(today).length;
     let pendingAlertHtml = '';
     if (pendingTxsCount > 0) {
       pendingAlertHtml = `
@@ -233,6 +271,7 @@ class PanelPage {
       let income = 0;
       let expense = 0;
       activeTxs.forEach(t => {
+        if (t.transfer_group_id) return;
         if (t.date.startsWith(m.key)) {
           if (t.amount > 0) {
             income += t.amount;
@@ -313,6 +352,7 @@ class PanelPage {
     let monthReconcileAdjustCents = 0;
 
     activeTxs.forEach(t => {
+      if (t.transfer_group_id) return;
       if (t.date.startsWith(currentMonthKey)) {
         const cat = app.categories.find(c => c.id === t.category_id);
         const catName = cat ? cat.name : 'Sem Categoria';
@@ -382,8 +422,9 @@ class PanelPage {
         const percent = totalMonthExpense > 0 ? Math.round((c.val / totalMonthExpense) * 100) : 0;
         const fmtVal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(c.val);
 
-        // Fetch transactions for tooltip detail (handles 'Sem Categoria' properly)
+        // Fetch transactions for tooltip detail (handles 'Sem Categoria' properly and excludes transfers)
         const catTxs = activeTxs.filter(t => {
+          if (t.transfer_group_id) return false;
           if (!t.date.startsWith(currentMonthKey)) return false;
           if (t.amount >= 0) return false;
           const cat = app.categories.find(c_ => c_.id === t.category_id);

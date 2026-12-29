@@ -393,38 +393,72 @@ class SettingsPage {
         </div>
         ` : ''}
 
-        ${isAdmin ? `
-        <!-- JSON Backup Import Card (Admin Only) -->
+        <!-- Exportação & Backup Completo Card -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
-            Importar Backup Local (JSON)
-          </h4>
-          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-            Se você possui arquivos de backup locais (<code>accounts.json</code>, <code>categories.json</code>, <code>transactions.json</code>, <code>batches.json</code>), selecione-os abaixo para restaurar o histórico.
-          </p>
-          <div style="display: flex; flex-direction: column; gap: 10px; font-size: 12px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
-              <span><strong>Contas (accounts.json):</strong></span>
-              <input type="file" id="json-import-accounts" accept=".json" style="max-width: 240px; font-size: 11px;">
-            </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
-              <span><strong>Categorias (categories.json):</strong></span>
-              <input type="file" id="json-import-categories" accept=".json" style="max-width: 240px; font-size: 11px;">
-            </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
-              <span><strong>Transações (transactions.json):</strong></span>
-              <input type="file" id="json-import-transactions" accept=".json" style="max-width: 240px; font-size: 11px;">
-            </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-              <span><strong>Lotes (batches.json):</strong></span>
-              <input type="file" id="json-import-batches" accept=".json" style="max-width: 240px; font-size: 11px;">
-            </div>
+          <div>
+            <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
+              Exportação & Backup Completo
+            </h4>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin-top: 6px; margin-bottom: 0;">
+              Seus dados pertencem a você. Baixe uma cópia completa (JSON restaurável com 1 clique) ou uma planilha das movimentações ativas pronta para o Excel.
+            </p>
           </div>
-          <button type="button" class="btn btn-primary" id="btn-json-import-submit" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600; margin-top: 4px;">
-            Carregar e Salvar no Sistema
-          </button>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;">
+            <button type="button" class="btn btn-primary" id="btn-export-full-json" style="padding: 10px 14px; font-size: 12px; font-weight: 600;">
+              📦 Exportar Backup Completo (.json)
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-export-full-csv" style="padding: 10px 14px; font-size: 12px; font-weight: 600;">
+              📊 Exportar Movimentações (.csv Excel)
+            </button>
+          </div>
+
+          ${isAdmin ? `
+            <div style="border-top: 1px solid var(--border-color); padding-top: 16px; display: flex; flex-direction: column; gap: 12px;">
+              <h5 style="margin: 0; font-size: 12px; text-transform: uppercase; color: var(--text-secondary);">
+                Restaurar Backup (Administrador)
+              </h5>
+              <p style="font-size: 12px; color: var(--text-muted); margin: 0; line-height: 1.4;">
+                Selecione um arquivo único <code>backup-lumen-AAAA-MM-DD.json</code> exportado pelo Lumen para restaurar contas, categorias, movimentações (com histórico), lotes e cenários.
+              </p>
+              <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                <input type="file" id="json-restore-unified-file" accept=".json" style="flex: 1; min-width: 200px; font-size: 12px;">
+                <button type="button" class="btn btn-primary" id="btn-json-restore-unified" style="padding: 9px 16px; font-size: 12px; font-weight: 600;">
+                  Restaurar Backup (.json)
+                </button>
+              </div>
+
+              <details style="margin-top: 4px; background: var(--bg-sidebar); border: 1px solid var(--border-color); border-radius: 6px; padding: 10px 12px;">
+                <summary style="font-size: 11px; color: var(--text-secondary); cursor: pointer; font-weight: 600;">
+                  Restaurar formato legado (4 arquivos separados: accounts.json, categories.json...)
+                </summary>
+                <div style="display: flex; flex-direction: column; gap: 10px; font-size: 12px; margin-top: 12px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
+                    <span><strong>Contas (accounts.json):</strong></span>
+                    <input type="file" id="json-import-accounts" accept=".json" style="max-width: 240px; font-size: 11px;">
+                  </div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
+                    <span><strong>Categorias (categories.json):</strong></span>
+                    <input type="file" id="json-import-categories" accept=".json" style="max-width: 240px; font-size: 11px;">
+                  </div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
+                    <span><strong>Transações (transactions.json):</strong></span>
+                    <input type="file" id="json-import-transactions" accept=".json" style="max-width: 240px; font-size: 11px;">
+                  </div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+                    <span><strong>Lotes (batches.json):</strong></span>
+                    <input type="file" id="json-import-batches" accept=".json" style="max-width: 240px; font-size: 11px;">
+                  </div>
+                  <button type="button" class="btn btn-secondary" id="btn-json-import-submit" style="width: 100%; padding: 8px; font-size: 12px; font-weight: 600; margin-top: 4px;">
+                    Importar Arquivos Legados
+                  </button>
+                </div>
+              </details>
+            </div>
+          ` : ''}
         </div>
 
+        ${isAdmin ? `
         <!-- Zona de Perigo Card (Admin Only) -->
         <div class="section-card" style="padding: 24px; border: 1px solid var(--color-expense-bg); background-color: hsla(0, 85%, 60%, 0.03); display: flex; flex-direction: column; gap: 14px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--color-expense);">
@@ -598,6 +632,101 @@ class SettingsPage {
         } finally {
           btnJsonImport.textContent = originalText;
           btnJsonImport.removeAttribute("disabled");
+        }
+      });
+    }
+
+    // 4A. Export Full Backup (.json) and Full Transactions (.csv)
+    const triggerDownload = (content, filename, mimeType) => {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
+    const btnExportJson = document.getElementById("btn-export-full-json");
+    if (btnExportJson) {
+      btnExportJson.addEventListener("click", () => {
+        try {
+          const todayStr = new Date().toLocaleDateString("en-CA");
+          const backupObj = app.buildBackupExport();
+          const jsonText = JSON.stringify(backupObj, null, 2);
+          triggerDownload(jsonText, `backup-lumen-${todayStr}.json`, "application/json;charset=utf-8");
+        } catch (err) {
+          alert("Erro ao gerar backup JSON: " + err.message);
+        }
+      });
+    }
+
+    const btnExportCsv = document.getElementById("btn-export-full-csv");
+    if (btnExportCsv) {
+      btnExportCsv.addEventListener("click", () => {
+        try {
+          const todayStr = new Date().toLocaleDateString("en-CA");
+          const csvText = app.buildTransactionsCsvExport({ includeTransfers: true });
+          triggerDownload(csvText, `lumen-movimentacoes-${todayStr}.csv`, "text/csv;charset=utf-8;");
+        } catch (err) {
+          alert("Erro ao exportar CSV: " + err.message);
+        }
+      });
+    }
+
+    // 4B. Unified 1-click JSON Backup Restore (Admin Only)
+    const btnUnifiedRestore = document.getElementById("btn-json-restore-unified");
+    if (btnUnifiedRestore) {
+      btnUnifiedRestore.addEventListener("click", async () => {
+        if (!app.isAdmin()) return;
+        const fileInput = document.getElementById("json-restore-unified-file");
+        const file = fileInput && fileInput.files && fileInput.files[0];
+        if (!file) {
+          alert("Selecione um arquivo backup-lumen-AAAA-MM-DD.json para restaurar.");
+          return;
+        }
+
+        const originalText = btnUnifiedRestore.textContent;
+        btnUnifiedRestore.textContent = "Lendo arquivo...";
+        btnUnifiedRestore.setAttribute("disabled", "true");
+
+        try {
+          const rawText = await file.text();
+          const parsed = JSON.parse(rawText);
+          const dataBlock = (parsed && parsed.format === "lumen-backup" && parsed.data) ? parsed.data : parsed;
+          if (!dataBlock || typeof dataBlock !== "object") {
+            throw new Error("Estrutura do arquivo JSON não reconhecida como backup do Lumen.");
+          }
+          const cAcc = Array.isArray(dataBlock.accounts) ? dataBlock.accounts.length : 0;
+          const cCat = Array.isArray(dataBlock.categories) ? dataBlock.categories.length : 0;
+          const cTx = Array.isArray(dataBlock.transactions) ? dataBlock.transactions.length : 0;
+          const cBatch = Array.isArray(dataBlock.batches) ? dataBlock.batches.length : 0;
+          const cScen = Array.isArray(dataBlock.scenarios) ? dataBlock.scenarios.length : 0;
+          const cItems = Array.isArray(dataBlock.scenario_items) ? dataBlock.scenario_items.length : 0;
+
+          const confirmMsg =
+            `Confirmar restauração do backup "${file.name}"?\n\n` +
+            `• Contas: ${cAcc}\n` +
+            `• Categorias: ${cCat}\n` +
+            `• Versões de movimentações: ${cTx}\n` +
+            `• Lotes CSV: ${cBatch}\n` +
+            `• Cenários / Itens: ${cScen} / ${cItems}\n\n` +
+            `Os dados serão gravados e sincronizados no banco atual.`;
+
+          if (!confirm(confirmMsg)) return;
+
+          btnUnifiedRestore.textContent = "Restaurando...";
+          await app.restoreBackupPayload(parsed);
+          appInstance.updateTasksBadge();
+          alert("Backup restaurado e sincronizado com sucesso!");
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Falha na restauração do backup: " + err.message);
+        } finally {
+          btnUnifiedRestore.textContent = originalText;
+          btnUnifiedRestore.removeAttribute("disabled");
         }
       });
     }

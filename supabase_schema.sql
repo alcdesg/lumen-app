@@ -61,6 +61,7 @@ create table if not exists public.transactions (
     import_batch_id text,
     replaced_by_version integer,
     member text,
+    transfer_group_id text,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     created_by_user text,
@@ -301,25 +302,25 @@ begin
       insert into public.transactions (
         id, version, account_id, category_id, description, amount, date, status,
         is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-        member, created_at, updated_at, created_by_user, user_id
+        member, transfer_group_id, created_at, updated_at, created_by_user, user_id
       )
       values (
         v_prev.id, v_next_version, v_prev.account_id, v_prev.category_id, v_prev.description,
         v_prev.amount, v_prev.date, v_prev.status,
         true, false, v_prev.parent_id, v_prev.import_batch_id, null,
-        v_prev.member, v_prev.created_at, now(), v_actor_email, coalesce(v_prev.user_id, auth.uid())
+        v_prev.member, v_prev.transfer_group_id, v_prev.created_at, now(), v_actor_email, coalesce(v_prev.user_id, auth.uid())
       );
     else
       insert into public.transactions (
         id, version, account_id, category_id, description, amount, date, status,
         is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-        member, created_at, updated_at, created_by_user, user_id
+        member, transfer_group_id, created_at, updated_at, created_by_user, user_id
       )
       values (
         v_latest.id, v_next_version, v_latest.account_id, v_latest.category_id, v_latest.description,
         v_latest.amount, v_latest.date, v_latest.status,
         false, true, v_latest.parent_id, v_latest.import_batch_id, null,
-        v_latest.member, v_latest.created_at, now(), v_actor_email, coalesce(v_latest.user_id, auth.uid())
+        v_latest.member, v_latest.transfer_group_id, v_latest.created_at, now(), v_actor_email, coalesce(v_latest.user_id, auth.uid())
       );
     end if;
   end loop;
@@ -415,7 +416,7 @@ begin
     insert into public.transactions (
       id, version, account_id, category_id, description, amount, date, status,
       is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-      member, created_at, updated_at, created_by_user, user_id
+      member, transfer_group_id, created_at, updated_at, created_by_user, user_id
     )
     values (
       v_latest.id, v_next_version,
@@ -427,6 +428,7 @@ begin
       coalesce(v_upd ->> 'status', v_latest.status),
       v_next_active, v_next_deleted, v_latest.parent_id, v_latest.import_batch_id, null,
       coalesce(v_upd ->> 'member', v_latest.member),
+      coalesce(v_upd ->> 'transfer_group_id', v_latest.transfer_group_id),
       v_latest.created_at, v_now, p_actor_label, coalesce(v_latest.user_id, p_user_id)
     )
     returning * into v_inserted;
@@ -440,13 +442,15 @@ begin
     insert into public.transactions (
       id, version, account_id, category_id, description, amount, date, status,
       is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-      member, created_at, updated_at, created_by_user, user_id
+      member, transfer_group_id, created_at, updated_at, created_by_user, user_id
     )
     values (
       v_cr ->> 'id', 1, v_cr ->> 'account_id', v_cr ->> 'category_id',
       v_cr ->> 'description', (v_cr ->> 'amount')::numeric, v_cr ->> 'date',
-      v_cr ->> 'status', true, false, null, null, null,
-      coalesce(v_cr ->> 'member', 'Casal'), v_now, v_now, p_actor_label, p_user_id
+      v_cr ->> 'status', true, false, null, v_cr ->> 'import_batch_id', null,
+      coalesce(v_cr ->> 'member', 'Casal'),
+      v_cr ->> 'transfer_group_id',
+      v_now, v_now, p_actor_label, p_user_id
     )
     returning * into v_inserted;
 
@@ -978,6 +982,7 @@ begin
      or new.status is distinct from old.status
      or new.member is distinct from old.member
      or new.is_deleted is distinct from old.is_deleted
+     or new.transfer_group_id is distinct from old.transfer_group_id
      or new.created_at is distinct from old.created_at
      or new.created_by_user is distinct from old.created_by_user then
     raise exception 'CONFLICT: Versão v% da transação % é imutável; crie uma nova versão em vez de sobrescrever.',
@@ -1077,7 +1082,7 @@ begin
     insert into public.transactions (
       id, version, account_id, category_id, description, amount, date, status,
       is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-      member, created_at, updated_at, created_by_user, user_id
+      member, transfer_group_id, created_at, updated_at, created_by_user, user_id
     ) values (
       v_latest.id, v_next_version,
       coalesce(v_upd ->> 'account_id', v_latest.account_id),
@@ -1089,6 +1094,7 @@ begin
       v_next_active, v_next_deleted, v_latest.parent_id,
       coalesce(v_upd ->> 'import_batch_id', v_latest.import_batch_id),
       null, coalesce(v_upd ->> 'member', v_latest.member),
+      coalesce(v_upd ->> 'transfer_group_id', v_latest.transfer_group_id),
       v_latest.created_at, v_now, v_actor_email, coalesce(v_latest.user_id, auth.uid())
     ) returning * into v_inserted;
 
@@ -1099,11 +1105,12 @@ begin
     insert into public.transactions (
       id, version, account_id, category_id, description, amount, date, status,
       is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
-      member, created_at, updated_at, created_by_user, user_id
+      member, transfer_group_id, created_at, updated_at, created_by_user, user_id
     ) values (
       v_cr ->> 'id', 1, v_cr ->> 'account_id', v_cr ->> 'category_id', v_cr ->> 'description',
       (v_cr ->> 'amount')::numeric, v_cr ->> 'date', v_cr ->> 'status', true, false,
       v_cr ->> 'parent_id', v_cr ->> 'import_batch_id', null, coalesce(v_cr ->> 'member', 'Casal'),
+      v_cr ->> 'transfer_group_id',
       coalesce((v_cr ->> 'created_at')::timestamptz, v_now), v_now, v_actor_email, auth.uid()
     ) returning * into v_inserted;
 
@@ -1265,3 +1272,36 @@ create trigger trg_scenario_items_freeze_materialized
   before update or delete on public.scenario_items
   for each row
   execute function private.guard_materialized_scenario_item();
+
+-- ====================================================================
+-- BLOCK 1 MIGRATIONS: TRANSFERS & MCP IDEMPOTENCY KEYS
+-- ====================================================================
+
+alter table public.transactions
+  add column if not exists transfer_group_id text;
+
+create index if not exists idx_transactions_transfer_group_id
+  on public.transactions (transfer_group_id)
+  where transfer_group_id is not null;
+
+create table if not exists public.mcp_idempotency_keys (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  tool_name text not null,
+  idempotency_key text not null check (char_length(idempotency_key) between 1 and 128),
+  request_hash text not null,
+  status text not null check (status in ('in_progress', 'completed')),
+  response_json jsonb,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '7 days'),
+  primary key (user_id, tool_name, idempotency_key)
+);
+
+create index if not exists idx_mcp_idempotency_keys_expires_at
+  on public.mcp_idempotency_keys (expires_at);
+
+alter table public.mcp_idempotency_keys enable row level security;
+
+revoke all on table public.mcp_idempotency_keys from public;
+revoke all on table public.mcp_idempotency_keys from anon;
+revoke all on table public.mcp_idempotency_keys from authenticated;
+grant select, insert, update, delete on table public.mcp_idempotency_keys to service_role;

@@ -11,6 +11,13 @@ class Transaction {
     return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   }
 
+  static generateTransferGroupId() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `trf-${crypto.randomUUID()}`;
+    }
+    return `trf-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+  }
+
   static normalizeMember(member) {
     const clean = String(member || '').replace(/\s+/g, ' ').trim();
     if (!clean) return 'Casal';
@@ -53,6 +60,7 @@ class Transaction {
     parent_id = null,
     is_deleted = false,
     member = 'Casal',
+    transfer_group_id = null,
     created_by_user = null,
     user_id = null
   }) {
@@ -76,8 +84,13 @@ class Transaction {
     this.import_batch_id = import_batch_id !== undefined ? import_batch_id : null;
     this.parent_id = parent_id !== undefined ? parent_id : null;
     this.member = Transaction.normalizeMember(member);
+    this.transfer_group_id = transfer_group_id !== undefined && transfer_group_id !== '' ? transfer_group_id : null;
     this.created_by_user = created_by_user || null;
     this.user_id = user_id || null;
+  }
+
+  isTransfer() {
+    return Boolean(this.transfer_group_id);
   }
 
   validate() {
@@ -143,6 +156,7 @@ class Transaction {
       parent_id: updatedFields.parent_id !== undefined ? updatedFields.parent_id : this.parent_id,
       is_deleted: nextDeleted,
       member: updatedFields.member !== undefined ? updatedFields.member : this.member,
+      transfer_group_id: updatedFields.transfer_group_id !== undefined ? updatedFields.transfer_group_id : this.transfer_group_id,
       created_by_user: updatedFields.created_by_user !== undefined ? updatedFields.created_by_user : this.created_by_user,
       user_id: this.user_id
     });

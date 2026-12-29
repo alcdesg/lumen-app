@@ -223,6 +223,7 @@ class LumenApp {
       import_batch_id: t.import_batch_id !== undefined ? t.import_batch_id : null,
       replaced_by_version: t.replaced_by_version !== undefined ? t.replaced_by_version : null,
       member: t.member,
+      transfer_group_id: t.transfer_group_id !== undefined ? t.transfer_group_id : (rawExisting ? rawExisting.transfer_group_id : null),
       created_at: t.created_at,
       updated_at: t.updated_at || (rawExisting ? rawExisting.updated_at : new Date().toISOString()),
       created_by_user: t.created_by_user !== undefined ? t.created_by_user : (rawExisting ? rawExisting.created_by_user : null),
@@ -609,6 +610,266 @@ class LumenApp {
     }
   }
 
+  // --- Transfer Operations (Linked Append-Only Pair) ---
+
+  /**
+   * Returns (or creates) the system Transferência category for the given leg direction ('expense' | 'income').
+   */
+  getOrCreateTransferCategory(type) {
+    const cleanType = type === 'income' ? 'income' : 'expense';
+    const existing = this.categories.find(
+      c => c.is_active && c.type === cleanType && normalizeName(c.name) === 'transferencia'
+    );
+    if (existing) return existing;
+
+    const category = new Category({
+      name: 'Transferência',
+      type: cleanType,
+      created_by_user: this.currentUserEmail
+    });
+    category.validate();
+    this.categories.push(category);
+    this._pendingOps.categoryIds.add(category.id);
+    return category;
+  }
+
+  /**
+   * Resolves both legs of an active transfer given a transaction object, transaction id, or transfer_group_id.
+   * Uses allTransactions to detect hidden legs in private accounts (fail-closed privacy guard).
+   */
+  getTransferPair(txOrGroupId) {
+    let groupId = null;
+    if (txOrGroupId && typeof txOrGroupId === 'object') {
+      groupId = txOrGroupId.transfer_group_id || null;
+    } else if (typeof txOrGroupId === 'string') {
+      if (txOrGroupId.startsWith('trf-')) {
+        groupId = txOrGroupId;
+      } else {
+        const tx = this.getActiveTransaction(txOrGroupId);
+        groupId = tx ? tx.transfer_group_id : null;
+      }
+    }
+    if (!groupId) return null;
+
+    const visibleLegs = this.getActiveTransactions().filter(t => t.transfer_group_id === groupId);
+    const allEffectiveLegs = this._getEffectiveTransactionsFrom(
+      this.allTransactions && this.allTransactions.length > 0 ? this.allTransactions : this.transactions
+    ).filter(t => t.transfer_group_id === groupId);
+
+    const outgoing = visibleLegs.find(t => Number(t.amount) < 0) || null;
+    const incoming = visibleLegs.find(t => Number(t.amount) > 0) || null;
+    const hasHiddenLeg = allEffectiveLegs.length > visibleLegs.length ||
+      (visibleLegs.length > 0 && (!outgoing || !incoming));
+    const isComplete = Boolean(outgoing && incoming && !hasHiddenLeg);
+
+    return {
+      groupId,
+      outgoing,
+      incoming,
+      visibleLegs,
+      allCount: allEffectiveLegs.length,
+      hasHiddenLeg,
+      isComplete
+    };
+  }
+
+  /**
+   * Creates an atomic linked transfer between two distinct active accessible accounts.
+   */
+  addTransfer({ source_account_id, destination_account_id, amount, date, description, status, member }) {
+    this._requireEdit('criar transferências');
+    if (!source_account_id || !destination_account_id) {
+      throw new Error("Selecione a conta de origem e a conta de destino.");
+    }
+    if (source_account_id === destination_account_id) {
+      throw new Error("A conta de origem e a conta de destino devem ser diferentes.");
+    }
+
+    const srcAcc = this.accounts.find(a => a.id === source_account_id && a.is_active);
+    if (!srcAcc) throw new Error("A conta de origem selecionada é inválida, inativa ou inacessível.");
+
+    const dstAcc = this.accounts.find(a => a.id === destination_account_id && a.is_active);
+    if (!dstAcc) throw new Error("A conta de destino selecionada é inválida, inativa ou inacessível.");
+
+    const absAmount = Math.abs(Number(amount));
+    if (!Number.isFinite(absAmount) || absAmount <= 0) {
+      throw new Error("O valor da transferência deve ser maior que zero.");
+    }
+
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const cleanDate = typeof date === 'string' ? date.trim() : '';
+    const resolvedStatus = status || (cleanDate && cleanDate <= todayStr ? 'confirmed' : 'planned');
+    const cleanDesc = (description && String(description).trim())
+      ? String(description).trim()
+      : `Transferência: ${srcAcc.name} → ${dstAcc.name}`;
+    const resolvedMember = Transaction.normalizeMember(member || 'Casal');
+
+    const outCat = this.getOrCreateTransferCategory('expense');
+    const inCat = this.getOrCreateTransferCategory('income');
+    const groupId = Transaction.generateTransferGroupId();
+    const nowIso = new Date().toISOString();
+
+    const outTx = new Transaction({
+      account_id: srcAcc.id,
+      category_id: outCat.id,
+      description: cleanDesc,
+      amount: -absAmount,
+      date: cleanDate,
+      status: resolvedStatus,
+      version: 1,
+      is_active: true,
+      member: resolvedMember,
+      transfer_group_id: groupId,
+      created_at: nowIso,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
+
+    const inTx = new Transaction({
+      account_id: dstAcc.id,
+      category_id: inCat.id,
+      description: cleanDesc,
+      amount: absAmount,
+      date: cleanDate,
+      status: resolvedStatus,
+      version: 1,
+      is_active: true,
+      member: resolvedMember,
+      transfer_group_id: groupId,
+      created_at: nowIso,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
+
+    outTx.validate();
+    inTx.validate();
+
+    this.transactions.push(outTx, inTx);
+    [outTx, inTx].forEach(tx => {
+      this._pendingOps.txCreations.push({
+        id: tx.id,
+        account_id: tx.account_id,
+        category_id: tx.category_id,
+        description: tx.description,
+        amount: tx.amount,
+        date: tx.date,
+        status: tx.status,
+        member: tx.member,
+        parent_id: tx.parent_id,
+        import_batch_id: tx.import_batch_id,
+        transfer_group_id: tx.transfer_group_id,
+        created_at: tx.created_at
+      });
+    });
+
+    return { transfer_group_id: groupId, outgoing: outTx, incoming: inTx };
+  }
+
+  /**
+   * Atomically updates both legs of a linked transfer (creates version N+1 for both).
+   */
+  updateTransfer(txOrGroupId, updatedFields = {}, options = {}) {
+    this._requireEdit('editar transferências');
+    const pair = this.getTransferPair(txOrGroupId);
+    if (!pair) {
+      throw new Error("Transferência ativa não encontrada.");
+    }
+    if (!pair.isComplete) {
+      throw new Error("Não é possível alterar esta transferência porque uma das contas envolvidas é privada ou não está acessível ao seu usuário.");
+    }
+
+    const allowConfirmed = Boolean(options.allowConfirmed || updatedFields.allowConfirmed);
+    if ((pair.outgoing.status === 'confirmed' || pair.incoming.status === 'confirmed') && !allowConfirmed) {
+      throw new Error(
+        `A transferência "${pair.outgoing.description}" (${pair.outgoing.date}) já está CONFIRMADA e exige desbloqueio explícito para edição.`
+      );
+    }
+
+    const nextSrcId = updatedFields.source_account_id !== undefined ? updatedFields.source_account_id : pair.outgoing.account_id;
+    const nextDstId = updatedFields.destination_account_id !== undefined ? updatedFields.destination_account_id : pair.incoming.account_id;
+    if (nextSrcId === nextDstId) {
+      throw new Error("A conta de origem e a conta de destino devem ser diferentes.");
+    }
+
+    if (nextSrcId !== pair.outgoing.account_id) {
+      const srcAcc = this.accounts.find(a => a.id === nextSrcId && a.is_active);
+      if (!srcAcc) throw new Error("A nova conta de origem é inválida ou inativa.");
+    }
+    if (nextDstId !== pair.incoming.account_id) {
+      const dstAcc = this.accounts.find(a => a.id === nextDstId && a.is_active);
+      if (!dstAcc) throw new Error("A nova conta de destino é inválida ou inativa.");
+    }
+
+    const nextAbsAmount = updatedFields.amount !== undefined
+      ? Math.abs(Number(updatedFields.amount))
+      : Math.abs(Number(pair.outgoing.amount));
+    if (!Number.isFinite(nextAbsAmount) || nextAbsAmount <= 0) {
+      throw new Error("O valor da transferência deve ser maior que zero.");
+    }
+
+    const nextDate = updatedFields.date !== undefined ? updatedFields.date : pair.outgoing.date;
+    const nextStatus = updatedFields.status !== undefined ? updatedFields.status : pair.outgoing.status;
+    const nextDesc = updatedFields.description !== undefined ? updatedFields.description : pair.outgoing.description;
+    const nextMember = updatedFields.member !== undefined ? updatedFields.member : pair.outgoing.member;
+
+    const nowIso = new Date().toISOString();
+    const newOut = pair.outgoing.createNewVersion({
+      account_id: nextSrcId,
+      amount: -nextAbsAmount,
+      date: nextDate,
+      status: nextStatus,
+      description: nextDesc,
+      member: nextMember,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
+    const newIn = pair.incoming.createNewVersion({
+      account_id: nextDstId,
+      amount: nextAbsAmount,
+      date: nextDate,
+      status: nextStatus,
+      description: nextDesc,
+      member: nextMember,
+      updated_at: nowIso,
+      created_by_user: this.currentUserEmail
+    });
+
+    newOut.validate();
+    newIn.validate();
+
+    pair.outgoing.is_active = false;
+    pair.outgoing.replaced_by_version = newOut.version;
+    pair.outgoing.updated_at = nowIso;
+
+    pair.incoming.is_active = false;
+    pair.incoming.replaced_by_version = newIn.version;
+    pair.incoming.updated_at = nowIso;
+
+    this.transactions.push(newOut, newIn);
+
+    [
+      { prev: pair.outgoing, next: newOut },
+      { prev: pair.incoming, next: newIn }
+    ].forEach(({ prev, next }) => {
+      this._pendingOps.txUpdates.push({
+        id: prev.id,
+        expected_version: prev.version,
+        allow_confirmed: allowConfirmed,
+        account_id: next.account_id,
+        category_id: next.category_id,
+        description: next.description,
+        amount: next.amount,
+        date: next.date,
+        status: next.status,
+        member: next.member,
+        import_batch_id: next.import_batch_id,
+        transfer_group_id: next.transfer_group_id
+      });
+    });
+
+    return { transfer_group_id: pair.groupId, outgoing: newOut, incoming: newIn };
+  }
+
   /**
    * Adds a new transaction (Version 1).
    */
@@ -648,6 +909,7 @@ class LumenApp {
       member: tx.member,
       parent_id: tx.parent_id,
       import_batch_id: tx.import_batch_id,
+      transfer_group_id: tx.transfer_group_id,
       created_at: tx.created_at
     });
     return tx;
@@ -656,12 +918,28 @@ class LumenApp {
   /**
    * Updates an existing transaction by creating a new version.
    * Mirrors MCP protection: rejects edits to 'confirmed' transactions unless allowConfirmed: true.
+   * If the transaction belongs to a linked transfer, delegates atomically to updateTransfer().
    */
   updateTransaction(id, updatedFields, options = {}) {
     this._requireEdit('editar lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação ativa não encontrada para edição.");
+    }
+
+    if (activeTx.transfer_group_id) {
+      const transferPatch = {};
+      if (updatedFields) {
+        if (updatedFields.amount !== undefined) transferPatch.amount = Math.abs(Number(updatedFields.amount));
+        if (updatedFields.date !== undefined) transferPatch.date = updatedFields.date;
+        if (updatedFields.description !== undefined) transferPatch.description = updatedFields.description;
+        if (updatedFields.status !== undefined) transferPatch.status = updatedFields.status;
+        if (updatedFields.member !== undefined) transferPatch.member = updatedFields.member;
+        if (updatedFields.source_account_id !== undefined) transferPatch.source_account_id = updatedFields.source_account_id;
+        if (updatedFields.destination_account_id !== undefined) transferPatch.destination_account_id = updatedFields.destination_account_id;
+      }
+      const res = this.updateTransfer(activeTx.transfer_group_id, transferPatch, options);
+      return Number(activeTx.amount) < 0 ? res.outgoing : res.incoming;
     }
 
     const allowConfirmed = Boolean(options.allowConfirmed || (updatedFields && updatedFields.allowConfirmed));
@@ -737,6 +1015,42 @@ class LumenApp {
     }
 
     const allowConfirmed = Boolean(options && options.allowConfirmed);
+
+    if (activeTx.transfer_group_id) {
+      const pair = this.getTransferPair(activeTx.transfer_group_id);
+      if (!pair || !pair.isComplete) {
+        throw new Error("Não é possível excluir esta transferência porque uma das contas envolvidas é privada ou não está acessível ao seu usuário.");
+      }
+      if ((pair.outgoing.status === 'confirmed' || pair.incoming.status === 'confirmed') && !allowConfirmed) {
+        throw new Error(
+          `A transferência "${pair.outgoing.description}" (${pair.outgoing.date}) já está CONFIRMADA e exige confirmação explícita para enviar à lixeira.`
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const deletedLegs = [pair.outgoing, pair.incoming].map(leg => {
+        const del = leg.createNewVersion({
+          is_deleted: true,
+          is_active: false,
+          updated_at: nowIso,
+          created_by_user: this.currentUserEmail
+        });
+        leg.is_active = false;
+        leg.replaced_by_version = del.version;
+        leg.updated_at = nowIso;
+        this.transactions.push(del);
+        this._pendingOps.txUpdates.push({
+          id: leg.id,
+          expected_version: leg.version,
+          allow_confirmed: allowConfirmed,
+          is_deleted: true,
+          is_active: false
+        });
+        return del;
+      });
+      return deletedLegs.find(d => d.id === activeTx.id) || deletedLegs[0];
+    }
+
     if (activeTx.status === 'confirmed' && !allowConfirmed) {
       throw new Error(
         `O lançamento "${activeTx.description}" (${activeTx.date}) já está CONFIRMADO (realizado) e exige confirmação explícita para enviar à lixeira.`
@@ -783,6 +1097,65 @@ class LumenApp {
 
     if (!deletedTx || !deletedTx.is_deleted || deletedTx.replaced_by_version !== null) {
       throw new Error(`Transação ${id} não encontrada na lixeira.`);
+    }
+
+    // If this transaction belongs to a transfer pair, restore both legs atomically
+    if (deletedTx.transfer_group_id) {
+      const groupId = deletedTx.transfer_group_id;
+      const latestByTxId = new Map();
+      for (const t of this.transactions) {
+        if (t.transfer_group_id !== groupId) continue;
+        const cur = latestByTxId.get(t.id);
+        if (!cur || t.version > cur.version) latestByTxId.set(t.id, t);
+      }
+      const allLatestByTxId = new Map();
+      const fullPool = (this.allTransactions && this.allTransactions.length > 0) ? this.allTransactions : this.transactions;
+      for (const t of fullPool) {
+        if (t.transfer_group_id !== groupId) continue;
+        const cur = allLatestByTxId.get(t.id);
+        if (!cur || t.version > cur.version) allLatestByTxId.set(t.id, t);
+      }
+      if (allLatestByTxId.size > latestByTxId.size) {
+        throw new Error("Não é possível restaurar esta transferência porque uma das contas envolvidas é privada ou não está acessível ao seu usuário.");
+      }
+
+      const deletedLegs = Array.from(latestByTxId.values()).filter(t => t.is_deleted && t.replaced_by_version === null);
+      const hasOut = deletedLegs.some(t => Number(t.amount) < 0);
+      const hasIn = deletedLegs.some(t => Number(t.amount) > 0);
+      if (deletedLegs.length === 0) {
+        throw new Error(`Transferência ${id} não encontrada na lixeira.`);
+      }
+      if (!hasOut || !hasIn) {
+        throw new Error("Não é possível restaurar esta transferência porque uma das contas envolvidas é privada ou não está acessível ao seu usuário.");
+      }
+      for (const leg of deletedLegs) {
+        const acc = this.accounts.find(a => a.id === leg.account_id && a.is_active);
+        if (!acc) throw new Error("Não é possível restaurar a transferência: uma das contas associadas foi desativada ou não está acessível.");
+        const cat = this.categories.find(c => c.id === leg.category_id && c.is_active);
+        if (!cat) throw new Error("Não é possível restaurar a transferência: a categoria associada foi desativada.");
+      }
+
+      const nowIso = new Date().toISOString();
+      const restoredLegs = deletedLegs.map(leg => {
+        const restored = leg.createNewVersion({
+          is_deleted: false,
+          is_active: true,
+          updated_at: nowIso,
+          created_by_user: this.currentUserEmail
+        });
+        leg.replaced_by_version = restored.version;
+        leg.updated_at = nowIso;
+        this.transactions.push(restored);
+        this._pendingOps.txUpdates.push({
+          id: leg.id,
+          expected_version: leg.version,
+          is_restore: true,
+          is_deleted: false,
+          is_active: true
+        });
+        return restored;
+      });
+      return restoredLegs.find(r => r.id === id) || restoredLegs[0];
     }
 
     const acc = this.accounts.find(a => a.id === deletedTx.account_id && a.is_active);
@@ -864,6 +1237,23 @@ class LumenApp {
   }
 
   /**
+   * Logical count of overdue planned items (counts each linked transfer pair as 1 task).
+   */
+  getPendingTasksDisplayCount(today) {
+    const pending = this.getPendingPlannedTransactions(today);
+    const seenGroups = new Set();
+    let count = 0;
+    for (const t of pending) {
+      if (t.transfer_group_id) {
+        if (seenGroups.has(t.transfer_group_id)) continue;
+        seenGroups.add(t.transfer_group_id);
+      }
+      count++;
+    }
+    return count;
+  }
+
+  /**
    * Finds a likely matching planned transaction for a given CSV row (scoped to accessible accounts).
    */
   findMatchingPlannedTransaction(row, alreadyMatchedPlannedIds = []) {
@@ -887,6 +1277,7 @@ class LumenApp {
 
     return this.getActiveTransactions().find(t => {
       if (t.status !== 'planned') return false;
+      if (t.transfer_group_id) return false;
       if (t.account_id !== acc.id) return false;
       if (t.category_id !== cat.id) return false;
       if (alreadyMatchedPlannedIds.includes(t.id)) return false;
@@ -961,6 +1352,19 @@ class LumenApp {
     }
     if (activeTx.status !== 'planned') {
       throw new Error("Apenas transações com status 'Planejado' podem ser reconciliadas.");
+    }
+
+    if (activeTx.transfer_group_id) {
+      if (import_batch_id) {
+        throw new Error("Transferências vinculadas não podem ser conciliadas unilateralmente por lote CSV.");
+      }
+      const res = this.updateTransfer(activeTx.transfer_group_id, {
+        status: status || 'confirmed',
+        amount: amount !== undefined ? Math.abs(Number(amount)) : undefined,
+        date: date !== undefined ? date : undefined,
+        description: description !== undefined ? description : undefined
+      });
+      return Number(activeTx.amount) < 0 ? res.outgoing : res.incoming;
     }
 
     const nowIso = new Date().toISOString();
@@ -1047,6 +1451,12 @@ class LumenApp {
           return {
             success: false,
             errors: [`Linha ${row.row}: a transação planejada selecionada para conciliação não está mais ativa/planejada.`]
+          };
+        }
+        if (targetTx.transfer_group_id) {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: transferências entre contas não podem ser conciliadas unilateralmente via CSV.`]
           };
         }
         usedReconcileTargets.add(targetId);
@@ -1806,6 +2216,7 @@ class LumenApp {
     const map = new Map();
 
     for (const tx of activeTxs) {
+      if (tx.transfer_group_id) continue;
       const key = this.getRecurringSeriesKey(tx);
       if (!map.has(key)) {
         const cat = this.categories.find(c => c.id === tx.category_id);
@@ -2282,5 +2693,253 @@ class LumenApp {
 
     await this.save();
     return { adjusted: true, diff, transaction: tx };
+  }
+
+  // --- Full Backup & Export (JSON + CSV) ---
+
+  /**
+   * Builds a complete self-contained JSON backup object (format_version: 2).
+   * Admins export the full accessible cloud ledger; non-admins export only accounts/transactions they can access.
+   */
+  buildBackupExport() {
+    const isAdmin = this.isAdmin();
+    const accountsToExport = (isAdmin && Array.isArray(this.allAccounts) && this.allAccounts.length > 0)
+      ? this.allAccounts
+      : this.accounts;
+    const txsToExport = (isAdmin && Array.isArray(this.allTransactions) && this.allTransactions.length > 0)
+      ? this.allTransactions
+      : this.transactions;
+
+    const safeSettings = {};
+    Object.entries(this.settings || {}).forEach(([k, v]) => {
+      if (k === 'admin_master_password') return;
+      if (!isAdmin && k === 'user_roles') return;
+      safeSettings[k] = v;
+    });
+
+    const plainAccounts = accountsToExport.map(a => ({
+      id: a.id,
+      name: a.name,
+      initial_balance: Number(a.initial_balance || 0),
+      is_active: a.is_active !== false,
+      allowed_emails: Array.isArray(a.allowed_emails) ? [...a.allowed_emails] : [],
+      created_at: a.created_at,
+      updated_at: a.updated_at,
+      created_by_user: a.created_by_user || null
+    }));
+
+    const plainCategories = this.categories.map(c => ({
+      id: c.id,
+      name: c.name,
+      type: c.type,
+      is_active: c.is_active !== false,
+      created_by_user: c.created_by_user || null
+    }));
+
+    const plainTransactions = [...txsToExport]
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)) || Number(a.version) - Number(b.version))
+      .map(t => ({
+        id: t.id,
+        version: Number(t.version || 1),
+        account_id: t.account_id,
+        category_id: t.category_id,
+        description: t.description,
+        amount: Number(t.amount),
+        date: t.date,
+        status: t.status,
+        is_active: t.is_active !== false && !t.is_deleted,
+        is_deleted: t.is_deleted === true,
+        parent_id: t.parent_id || null,
+        import_batch_id: t.import_batch_id || null,
+        replaced_by_version: t.replaced_by_version !== undefined ? t.replaced_by_version : null,
+        member: t.member || 'Casal',
+        transfer_group_id: t.transfer_group_id || null,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+        created_by_user: t.created_by_user || null
+      }));
+
+    const plainBatches = (this.batches || []).map(b => ({
+      id: b.id,
+      filename: b.filename,
+      imported_at: b.imported_at,
+      status: b.status,
+      transaction_ids: Array.isArray(b.transaction_ids) ? [...b.transaction_ids] : [],
+      created_by_user: b.created_by_user || null
+    }));
+
+    const plainScenarios = (this.scenarios || []).map(s => ({
+      id: s.id,
+      name: s.name,
+      description: s.description || '',
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+      archived_at: s.archived_at || null,
+      created_by_user: s.created_by_user || null
+    }));
+
+    const plainScenarioItems = (this.scenarioItems || []).map(i => ({
+      id: i.id,
+      scenario_id: i.scenario_id,
+      type: i.type,
+      amount: Number(i.amount),
+      description: i.description,
+      date: i.date,
+      category_id: i.category_id || null,
+      account_id: i.account_id || null,
+      member: i.member || 'Casal',
+      status: i.status || 'draft',
+      materialized_transaction_id: i.materialized_transaction_id || null,
+      valor_orcado: i.valor_orcado !== undefined ? i.valor_orcado : null,
+      data_orcada: i.data_orcada !== undefined ? i.data_orcada : null,
+      created_at: i.created_at,
+      updated_at: i.updated_at,
+      created_by_user: i.created_by_user || null
+    }));
+
+    return {
+      format: 'lumen-backup',
+      format_version: 2,
+      exported_at: new Date().toISOString(),
+      exported_by: this.currentUserEmail || 'local',
+      counts: {
+        accounts: plainAccounts.length,
+        categories: plainCategories.length,
+        transactions: plainTransactions.length,
+        batches: plainBatches.length,
+        scenarios: plainScenarios.length,
+        scenario_items: plainScenarioItems.length
+      },
+      data: {
+        accounts: plainAccounts,
+        categories: plainCategories,
+        transactions: plainTransactions,
+        batches: plainBatches,
+        scenarios: plainScenarios,
+        scenario_items: plainScenarioItems,
+        settings: safeSettings
+      }
+    };
+  }
+
+  /**
+   * Builds a PT-BR Excel-ready CSV string (UTF-8 BOM, ';' separator, ',' decimals)
+   * of all active accessible transactions, compatible with Lumen's CSV importer.
+   */
+  buildTransactionsCsvExport({ includeTransfers = true } = {}) {
+    const accMap = new Map(this.accounts.map(a => [a.id, a.name]));
+    const catMap = new Map(this.categories.map(c => [c.id, c.name]));
+
+    const escapeCsvField = (val) => {
+      const s = String(val === null || val === undefined ? '' : val);
+      // Neutralize spreadsheet formula injection when opened in Excel (including leading whitespace)
+      const safe = /^[\s]*[=+\-@]|^[\t\r\n]/.test(s) ? `'${s}` : s;
+      if (/[;"\n\r]/.test(safe)) {
+        return `"${safe.replace(/"/g, '""')}"`;
+      }
+      return safe;
+    };
+
+    const txs = this.getActiveTransactions()
+      .filter(t => includeTransfers || !t.transfer_group_id)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+
+    const header = 'Data;Descricao;Valor;Categoria;Conta;Responsável;Status;Tipo';
+    const lines = [header];
+
+    for (const tx of txs) {
+      const dateBr = tx.date ? tx.date.split('-').reverse().join('/') : '';
+      const amountBr = Number(tx.amount).toFixed(2).replace('.', ',');
+      const catName = catMap.get(tx.category_id) || 'Sem Categoria';
+      const accName = accMap.get(tx.account_id) || 'Sem Conta';
+      const statusLabel = tx.status === 'confirmed' ? 'Confirmado' : 'Planejado';
+      const typeLabel = tx.transfer_group_id
+        ? 'Transferência'
+        : (Number(tx.amount) >= 0 ? 'Receita' : 'Despesa');
+
+      lines.push([
+        escapeCsvField(dateBr),
+        escapeCsvField(tx.description),
+        amountBr,
+        escapeCsvField(catName),
+        escapeCsvField(accName),
+        escapeCsvField(tx.member || 'Casal'),
+        escapeCsvField(statusLabel),
+        escapeCsvField(typeLabel)
+      ].join(';'));
+    }
+
+    return '\uFEFF' + lines.join('\r\n');
+  }
+
+  /**
+   * Restores a unified backup JSON payload (format_version 2) or legacy table map (Admin only).
+   */
+  async restoreBackupPayload(rawPayload) {
+    if (!this.isAdmin()) {
+      throw new Error('Permissão negada: apenas administradores podem restaurar backups.');
+    }
+    const payload = (rawPayload && rawPayload.format === 'lumen-backup' && rawPayload.data)
+      ? rawPayload.data
+      : rawPayload;
+
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Arquivo de backup inválido.');
+    }
+
+    const accounts = Array.isArray(payload.accounts) ? payload.accounts : null;
+    const categories = Array.isArray(payload.categories) ? payload.categories : null;
+    const transactions = Array.isArray(payload.transactions)
+      ? [...payload.transactions].sort((a, b) => Number(a.version || 1) - Number(b.version || 1))
+      : null;
+    const batches = Array.isArray(payload.batches) ? payload.batches : null;
+    const scenarios = Array.isArray(payload.scenarios) ? payload.scenarios : null;
+    const scenarioItems = Array.isArray(payload.scenario_items) ? payload.scenario_items : null;
+    const settings = (payload.settings && typeof payload.settings === 'object') ? payload.settings : null;
+
+    if (!accounts && !categories && !transactions && !batches && !scenarios && !scenarioItems) {
+      throw new Error('O backup não contém nenhuma coleção reconhecida (accounts, categories, transactions, batches, scenarios).');
+    }
+
+    const mergedAccounts = accounts ? accounts.map(a => new Account(a)) : (this.allAccounts.length > 0 ? this.allAccounts : this.accounts);
+    const mergedCategories = categories ? categories.map(c => new Category(c)) : this.categories;
+    const mergedTxs = transactions ? transactions.map(t => new Transaction(t)) : (this.allTransactions.length > 0 ? this.allTransactions : this.transactions);
+    const mergedBatches = batches !== null ? batches : this.batches;
+    const mergedScenarios = scenarios ? scenarios.map(s => new Scenario(s)) : this.scenarios;
+    const mergedScenarioItems = scenarioItems ? scenarioItems.map(i => new ScenarioItem(i)) : this.scenarioItems;
+
+    const mergedSettings = { ...(this.settings || {}) };
+    if (settings) {
+      Object.entries(settings).forEach(([k, v]) => {
+        if (k === 'admin_master_password') return;
+        // Preserve existing user_roles unless backup explicitly provides non-empty roles
+        if (k === 'user_roles' && (!v || typeof v !== 'object' || Object.keys(v).length === 0)) return;
+        mergedSettings[k] = v;
+      });
+    }
+
+    await this.storage.saveData({
+      accounts: mergedAccounts,
+      categories: mergedCategories,
+      transactions: mergedTxs,
+      batches: mergedBatches,
+      scenarios: mergedScenarios,
+      scenario_items: mergedScenarioItems,
+      settings: mergedSettings,
+      syncSettings: true,
+      isAdmin: true
+    });
+
+    this._resetPendingOps();
+    await this.init();
+
+    return {
+      accounts: mergedAccounts.length,
+      categories: mergedCategories.length,
+      transactions: mergedTxs.length,
+      batches: mergedBatches.length,
+      scenarios: mergedScenarios.length,
+      scenario_items: mergedScenarioItems.length
+    };
   }
 }

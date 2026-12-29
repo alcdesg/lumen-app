@@ -63,6 +63,7 @@ export interface TransactionRow {
   import_batch_id: string | null;
   replaced_by_version: number | null;
   member: MemberName;
+  transfer_group_id?: string | null;
   created_at: string;
   updated_at: string;
   created_by_user: string | null;
@@ -111,6 +112,8 @@ export interface LoadedState {
   allAccessibleActiveTransactions: TransactionRow[];
   /** Soft-deleted latest versions belonging to active & accessible accounts */
   trashedTransactions: TransactionRow[];
+  /** Total count of latest active/deleted legs per transfer_group_id across ALL accounts (fail-closed privacy guard) */
+  transferGroupCounts: Map<string, { active: number; trashed: number }>;
   scenarios: ScenarioRow[];
   scenarioItems: ScenarioItemRow[];
 }
@@ -307,6 +310,9 @@ export function formatTransactionCompact(
     ...(extra?.account_name ? { account_name: extra.account_name } : {}),
     category_id: tx.category_id,
     ...(extra?.category_name ? { category_name: extra.category_name } : {}),
+    ...(tx.transfer_group_id
+      ? { is_transfer: true, transfer_group_id: tx.transfer_group_id }
+      : {}),
     is_deleted: tx.is_deleted || undefined,
     created_by_user: tx.created_by_user,
   };
@@ -417,6 +423,7 @@ export async function loadState(
     version: Number(tx.version),
     amount: fromCents(toCents(tx.amount)),
     member: normalizeMemberSafe(tx.member),
+    transfer_group_id: tx.transfer_group_id || null,
   }));
 
   const latestById = getLatestVersionMap(normalizedAll);
@@ -424,8 +431,15 @@ export async function loadState(
   const activeTransactions: TransactionRow[] = [];
   const allAccessibleActiveTransactions: TransactionRow[] = [];
   const trashedTransactions: TransactionRow[] = [];
+  const transferGroupCounts = new Map<string, { active: number; trashed: number }>();
 
   for (const latest of latestById.values()) {
+    if (latest.transfer_group_id) {
+      const entry = transferGroupCounts.get(latest.transfer_group_id) || { active: 0, trashed: 0 };
+      if (latest.is_active && !latest.is_deleted) entry.active++;
+      else if (latest.is_deleted) entry.trashed++;
+      transferGroupCounts.set(latest.transfer_group_id, entry);
+    }
     if (!accessibleAccountIds.has(latest.account_id)) continue;
     visibleTxIds.add(latest.id);
     if (latest.is_active && !latest.is_deleted) {
@@ -475,6 +489,7 @@ export async function loadState(
     activeTransactions,
     allAccessibleActiveTransactions,
     trashedTransactions,
+    transferGroupCounts,
     scenarios,
     scenarioItems,
   };
@@ -600,6 +615,7 @@ interface RpcUpdatePayload {
   date?: string;
   status?: TransactionStatus;
   member?: MemberName;
+  transfer_group_id?: string | null;
   is_deleted?: boolean;
   is_active?: boolean;
 }
@@ -613,6 +629,7 @@ interface RpcCreationPayload {
   date: string;
   status: TransactionStatus;
   member: MemberName;
+  transfer_group_id?: string | null;
 }
 
 async function commitTransactionBatchRpc(
@@ -699,8 +716,10 @@ export function calculateDailyBalances(
     for (const t of dayTxs) {
       const c = toCents(t.amount);
       netCents += c;
-      if (c > 0) incomeCents += c;
-      else if (c < 0) expenseCents += Math.abs(c);
+      if (!t.transfer_group_id) {
+        if (c > 0) incomeCents += c;
+        else if (c < 0) expenseCents += Math.abs(c);
+      }
     }
 
     runningCents += netCents;
@@ -751,7 +770,7 @@ export function computeFinancialSummary(state: LoadedState, refDate?: string) {
   const effectiveTxs = state.activeTransactions;
 
   const futureIncomes = effectiveTxs
-    .filter((t) => t.date > todayStr && t.amount > 0)
+    .filter((t) => t.date > todayStr && t.amount > 0 && !t.transfer_group_id)
     .sort((a, b) => a.date.localeCompare(b.date));
 
   const daysToNextIncome = futureIncomes.length > 0
@@ -855,6 +874,7 @@ export function buildRecurringSeries(state: LoadedState): RecurringSeries[] {
   >();
 
   for (const tx of state.activeTransactions) {
+    if (tx.transfer_group_id) continue;
     const key = getRecurringSeriesKey(tx);
     if (!map.has(key)) {
       const cat = state.categories.find((c) => c.id === tx.category_id);
@@ -997,6 +1017,23 @@ export async function createTransactionOp(
   };
 }
 
+function resolveActiveTransferPair(
+  state: LoadedState,
+  groupId: string,
+  actionVerb: string,
+): { outgoing: TransactionRow; incoming: TransactionRow } {
+  const totalCount = state.transferGroupCounts.get(groupId)?.active ?? 0;
+  const visibleLegs = state.activeTransactions.filter((t) => t.transfer_group_id === groupId);
+  const outgoing = visibleLegs.find((t) => t.amount < 0);
+  const incoming = visibleLegs.find((t) => t.amount > 0);
+  if (!outgoing || !incoming || visibleLegs.length < totalCount) {
+    throw new DomainError(
+      `Não é possível ${actionVerb} esta transferência porque uma das contas envolvidas é privada ou não está acessível ao seu usuário.`,
+    );
+  }
+  return { outgoing, incoming };
+}
+
 export async function updateTransactionOp(
   supabase: SupabaseClient,
   actor: ActorContext,
@@ -1007,6 +1044,10 @@ export async function updateTransactionOp(
     date?: string;
     account_id?: string;
     account_name?: string;
+    source_account_id?: string;
+    source_account_name?: string;
+    destination_account_id?: string;
+    destination_account_name?: string;
     category_id?: string;
     category_name?: string;
     category_type?: CategoryType;
@@ -1023,6 +1064,74 @@ export async function updateTransactionOp(
     throw new DomainError(
       `Lançamento ativo "${input.transaction_id}" não encontrado ou pertence a conta inativa/sem permissão.`,
     );
+  }
+
+  if (activeTx.transfer_group_id) {
+    if (input.account_id || input.account_name) {
+      throw new DomainError(
+        "Para alterar contas de uma transferência, informe source_account_id/source_account_name ou destination_account_id/destination_account_name.",
+      );
+    }
+    if (input.category_id || input.category_name) {
+      throw new DomainError(
+        "Transferências usam automaticamente a categoria sistêmica 'Transferência' e não podem ter a categoria alterada.",
+      );
+    }
+    const groupId = activeTx.transfer_group_id;
+    const { outgoing, incoming } = resolveActiveTransferPair(state, groupId, "editar");
+
+    if ((outgoing.status === "confirmed" || incoming.status === "confirmed") && !input.allow_confirmed) {
+      throw new DomainError(
+        `A transferência "${outgoing.description}" (${outgoing.date}) já está CONFIRMADA. Confirme com o usuário e envie allow_confirmed: true.`,
+      );
+    }
+
+    const srcAcc = (input.source_account_id || input.source_account_name)
+      ? resolveAccount(state.accounts, { account_id: input.source_account_id, account_name: input.source_account_name })
+      : state.accounts.find((a) => a.id === outgoing.account_id);
+    const dstAcc = (input.destination_account_id || input.destination_account_name)
+      ? resolveAccount(state.accounts, { account_id: input.destination_account_id, account_name: input.destination_account_name })
+      : state.accounts.find((a) => a.id === incoming.account_id);
+
+    if (!srcAcc || !dstAcc) throw new DomainError("Conta de origem ou destino da transferência não encontrada.");
+    if (srcAcc.id === dstAcc.id) throw new DomainError("A conta de origem e a conta de destino da transferência devem ser diferentes.");
+
+    let nextAbsCents = Math.abs(toCents(outgoing.amount));
+    if (input.amount !== undefined) {
+      const c = Math.abs(toCents(input.amount));
+      if (c <= 0) throw new DomainError("O valor da transferência deve ser maior que zero.");
+      nextAbsCents = c;
+    }
+
+    const nextDate = input.date ?? outgoing.date;
+    assertValidISODate(nextDate);
+    const nextDesc = input.description !== undefined ? String(input.description).trim() : outgoing.description;
+    if (!nextDesc) throw new DomainError("A descrição não pode ficar vazia.");
+    const nextStatus = input.status ?? outgoing.status;
+    const nextMember = input.member !== undefined ? normalizeMember(input.member) : outgoing.member;
+
+    const isNoOp = srcAcc.id === outgoing.account_id && dstAcc.id === incoming.account_id &&
+      nextAbsCents === Math.abs(toCents(outgoing.amount)) && nextDate === outgoing.date &&
+      nextDesc === outgoing.description && nextStatus === outgoing.status && nextMember === outgoing.member;
+
+    if (isNoOp) {
+      return {
+        unchanged: true, is_transfer: true, transfer_group_id: groupId,
+        outgoing: formatTransactionCompact(outgoing, { account_name: srcAcc.name }),
+        incoming: formatTransactionCompact(incoming, { account_name: dstAcc.name }),
+      };
+    }
+
+    const { updated } = await commitTransactionBatchRpc(supabase, actor, [
+      { id: outgoing.id, expected_version: outgoing.version, allow_confirmed: Boolean(input.allow_confirmed), account_id: srcAcc.id, category_id: outgoing.category_id, description: nextDesc, amount: fromCents(-nextAbsCents), date: nextDate, status: nextStatus, member: nextMember, transfer_group_id: groupId },
+      { id: incoming.id, expected_version: incoming.version, allow_confirmed: Boolean(input.allow_confirmed), account_id: dstAcc.id, category_id: incoming.category_id, description: nextDesc, amount: fromCents(nextAbsCents), date: nextDate, status: nextStatus, member: nextMember, transfer_group_id: groupId },
+    ], []);
+
+    return {
+      is_transfer: true, transfer_group_id: groupId,
+      outgoing: formatTransactionCompact(updated.find((u) => u.id === outgoing.id) || updated[0], { account_name: srcAcc.name }),
+      incoming: formatTransactionCompact(updated.find((u) => u.id === incoming.id) || updated[1], { account_name: dstAcc.name }),
+    };
   }
 
   if (activeTx.status === "confirmed" && !input.allow_confirmed) {
@@ -1169,6 +1278,27 @@ export async function confirmTransactionOp(
     );
   }
 
+  if (activeTx.transfer_group_id) {
+    const groupId = activeTx.transfer_group_id;
+    const { outgoing, incoming } = resolveActiveTransferPair(state, groupId, "confirmar");
+    const nextAbsCents = input.final_amount !== undefined ? Math.abs(toCents(input.final_amount)) : Math.abs(toCents(outgoing.amount));
+    if (nextAbsCents <= 0) throw new DomainError("O valor final não pode ser zero.");
+    const nextDate = input.final_date ?? outgoing.date;
+    assertValidISODate(nextDate, "Data final");
+    const nextDesc = input.description !== undefined ? input.description.trim() : outgoing.description;
+    if (!nextDesc) throw new DomainError("A descrição não pode ficar vazia.");
+
+    const { updated } = await commitTransactionBatchRpc(supabase, actor, [
+      { id: outgoing.id, expected_version: outgoing.version, allow_confirmed: outgoing.status === "confirmed", status: "confirmed", amount: fromCents(-nextAbsCents), date: nextDate, description: nextDesc, transfer_group_id: groupId },
+      { id: incoming.id, expected_version: incoming.version, allow_confirmed: incoming.status === "confirmed", status: "confirmed", amount: fromCents(nextAbsCents), date: nextDate, description: nextDesc, transfer_group_id: groupId },
+    ], []);
+    return {
+      is_transfer: true, transfer_group_id: groupId,
+      outgoing: formatTransactionCompact(updated.find((u) => u.id === outgoing.id) || updated[0]),
+      incoming: formatTransactionCompact(updated.find((u) => u.id === incoming.id) || updated[1]),
+    };
+  }
+
   let nextAmount = activeTx.amount;
   if (input.final_amount !== undefined) {
     const absCents = Math.abs(toCents(input.final_amount));
@@ -1215,6 +1345,20 @@ export async function softDeleteTransactionOp(
   const activeTx = state.activeTransactions.find((t) => t.id === input.transaction_id);
   if (!activeTx) {
     throw new DomainError(`Lançamento ativo "${input.transaction_id}" não encontrado.`);
+  }
+  if (activeTx.transfer_group_id) {
+    const groupId = activeTx.transfer_group_id;
+    const { outgoing, incoming } = resolveActiveTransferPair(state, groupId, "excluir");
+    if ((outgoing.status === "confirmed" || incoming.status === "confirmed") && !input.allow_confirmed) {
+      throw new DomainError(
+        `A transferência "${outgoing.description}" (${outgoing.date}) já está CONFIRMADA. Confirme com o usuário e envie allow_confirmed: true.`,
+      );
+    }
+    const { updated } = await commitTransactionBatchRpc(supabase, actor, [
+      { id: outgoing.id, expected_version: outgoing.version, allow_confirmed: Boolean(input.allow_confirmed), is_deleted: true, is_active: false },
+      { id: incoming.id, expected_version: incoming.version, allow_confirmed: Boolean(input.allow_confirmed), is_deleted: true, is_active: false },
+    ], []);
+    return { deleted: true, recoverable: true, is_transfer: true, transfer_group_id: groupId, transactions: updated.map((u) => formatTransactionCompact(u)) };
   }
   if (activeTx.status === "confirmed" && !input.allow_confirmed) {
     throw new DomainError(
@@ -1322,6 +1466,38 @@ export async function restoreTransactionOp(
       `Lançamento "${input.transaction_id}" não encontrado na lixeira (ou conta inativa/sem permissão).`,
     );
   }
+  if (trashed.transfer_group_id) {
+    const groupId = trashed.transfer_group_id;
+    const totalTrashed = state.transferGroupCounts.get(groupId)?.trashed ?? 0;
+    const visibleTrashedLegs = state.trashedTransactions.filter((t) => t.transfer_group_id === groupId);
+    if (visibleTrashedLegs.length < totalTrashed || visibleTrashedLegs.length === 0) {
+      throw new DomainError(
+        "Não é possível restaurar esta transferência porque uma das contas envolvidas foi desativada ou é privada.",
+      );
+    }
+    for (const leg of visibleTrashedLegs) {
+      resolveCategory(state.categories, { category_id: leg.category_id }, { requireActive: true });
+    }
+    const { updated } = await commitTransactionBatchRpc(
+      supabase,
+      actor,
+      visibleTrashedLegs.map((leg) => ({
+        id: leg.id,
+        expected_version: leg.version,
+        is_restore: true,
+        is_deleted: false,
+        is_active: true,
+      })),
+      [],
+    );
+    return {
+      restored: true,
+      is_transfer: true,
+      transfer_group_id: groupId,
+      transactions: updated.map((u) => formatTransactionCompact(u)),
+    };
+  }
+
   // Parity with LumenApp.restoreTransaction: verify category is still active before restoring
   resolveCategory(state.categories, { category_id: trashed.category_id }, { requireActive: true });
 
@@ -1399,6 +1575,11 @@ export async function updateRecurringBatchOp(
     const activeTx = state.activeTransactions.find((t) => t.id === upd.transaction_id);
     if (!activeTx) {
       throw new DomainError(`Transação "${upd.transaction_id}" não encontrada ou inativa.`);
+    }
+    if (activeTx.transfer_group_id) {
+      throw new DomainError(
+        `A transação "${activeTx.description}" é uma transferência entre contas; use update_transaction para editá-la mantendo origem e destino sincronizados.`,
+      );
     }
     if (activeTx.status === "confirmed" && !upd.allow_confirmed) {
       throw new DomainError(
@@ -2665,5 +2846,951 @@ export async function promoteScenarioItemsOp(
   return {
     promoted_count: (parsed.promoted || []).length,
     promoted: parsed.promoted || [],
+  };
+}
+
+// ============================================================================
+// Block 1: Idempotency Helper (MCP Safe Retries on Timeout)
+// ============================================================================
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStringify(v)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStringify(v)}`).join(",")}}`;
+}
+
+async function sha256HexServer(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function withIdempotency<T extends Record<string, unknown>>(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  toolName: string,
+  idempotencyKey: string | undefined,
+  requestPayload: unknown,
+  executor: () => Promise<T>,
+): Promise<T & { idempotent_replay?: boolean; idempotency_key?: string }> {
+  const cleanKey = typeof idempotencyKey === "string" ? idempotencyKey.trim() : "";
+  if (!cleanKey) {
+    return await executor();
+  }
+  if (cleanKey.length > 128) {
+    throw new DomainError("idempotency_key deve ter entre 1 e 128 caracteres.");
+  }
+
+  const requestHash = await sha256HexServer(canonicalStringify(requestPayload));
+  const nowIso = new Date().toISOString();
+
+  // Opportunistic cleanup of expired keys for this user (non-blocking)
+  await supabase
+    .from("mcp_idempotency_keys")
+    .delete()
+    .eq("user_id", actor.userId)
+    .lt("expires_at", nowIso);
+
+  // Attempt atomic reservation first with short 2-minute lock TTL so crashed isolates never stall retries for 7 days
+  const lockExpiresIso = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+  const { error: insertErr } = await supabase.from("mcp_idempotency_keys").insert({
+    user_id: actor.userId,
+    tool_name: toolName,
+    idempotency_key: cleanKey,
+    request_hash: requestHash,
+    status: "in_progress",
+    expires_at: lockExpiresIso,
+  });
+
+  if (insertErr) {
+    if (insertErr.code === "23505") {
+      const { data: existing, error: selErr } = await supabase
+        .from("mcp_idempotency_keys")
+        .select("request_hash, status, response_json")
+        .eq("user_id", actor.userId)
+        .eq("tool_name", toolName)
+        .eq("idempotency_key", cleanKey)
+        .maybeSingle();
+
+      if (selErr || !existing) {
+        throw new Error(`Falha ao verificar idempotency_key: ${selErr?.message || "registro ausente"}`);
+      }
+      if (existing.request_hash !== requestHash) {
+        throw new DomainError(
+          `IDEMPOTENCY_CONFLICT: A chave "${cleanKey}" já foi usada com parâmetros diferentes em "${toolName}". Gere uma nova idempotency_key.`,
+        );
+      }
+      if (existing.status === "completed" && existing.response_json) {
+        return {
+          ...(existing.response_json as T),
+          idempotent_replay: true,
+          idempotency_key: cleanKey,
+        };
+      }
+      throw new DomainError(
+        `IDEMPOTENCY_IN_PROGRESS: Uma chamada idêntica com a chave "${cleanKey}" ainda está sendo processada. Aguarde alguns segundos e consulte o resultado.`,
+      );
+    }
+    throw new Error(`Erro ao registrar idempotency_key: ${insertErr.message}`);
+  }
+
+  try {
+    const result = await executor();
+    // Never cache uncommitted / validation-failed responses (e.g. create_transactions_batch ok: false)
+    if ((result as { ok?: boolean; committed?: boolean }).ok === false ||
+        (result as { committed?: boolean }).committed === false) {
+      await supabase
+        .from("mcp_idempotency_keys")
+        .delete()
+        .eq("user_id", actor.userId)
+        .eq("tool_name", toolName)
+        .eq("idempotency_key", cleanKey)
+        .eq("status", "in_progress");
+      return result;
+    }
+
+    const completedExpiresIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const { error: updErr } = await supabase
+      .from("mcp_idempotency_keys")
+      .update({
+        status: "completed",
+        response_json: result,
+        expires_at: completedExpiresIso,
+      })
+      .eq("user_id", actor.userId)
+      .eq("tool_name", toolName)
+      .eq("idempotency_key", cleanKey);
+
+    if (updErr) {
+      console.error("[lumen-mcp] failed to persist completed idempotency record:", updErr.message);
+    }
+
+    return {
+      ...result,
+      idempotency_key: cleanKey,
+    };
+  } catch (err) {
+    await supabase
+      .from("mcp_idempotency_keys")
+      .delete()
+      .eq("user_id", actor.userId)
+      .eq("tool_name", toolName)
+      .eq("idempotency_key", cleanKey)
+      .eq("status", "in_progress");
+    throw err;
+  }
+}
+
+// ============================================================================
+// Block 1: Native Account-to-Account Transfers (Linked Append-Only Pair)
+// ============================================================================
+
+async function getOrCreateTransferCategoryServer(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  categories: CategoryRow[],
+  type: CategoryType,
+): Promise<CategoryRow> {
+  const existing = categories.find(
+    (c) => c.is_active && c.type === type && normalizeName(c.name) === "transferencia",
+  );
+  if (existing) return existing;
+
+  const newCat: CategoryRow = {
+    id: generatePrefixedId("cat"),
+    name: "Transferência",
+    type,
+    is_active: true,
+    created_by_user: actor.actorLabel,
+    user_id: actor.userId,
+  };
+  const { error } = await supabase.from("categories").insert(newCat);
+  if (error) {
+    if (error.code === "23505") {
+      const { data: refetch } = await supabase
+        .from("categories")
+        .select("*")
+        .eq("type", type)
+        .eq("is_active", true);
+      const found = ((refetch || []) as CategoryRow[]).find(
+        (c) => normalizeName(c.name) === "transferencia",
+      );
+      if (found) return found;
+    }
+    throw new Error(`Erro ao criar categoria de transferência: ${error.message}`);
+  }
+  categories.push(newCat);
+  return newCat;
+}
+
+export async function createTransferOp(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  input: {
+    source_account_id?: string;
+    source_account_name?: string;
+    destination_account_id?: string;
+    destination_account_name?: string;
+    amount: number;
+    date: string;
+    description?: string;
+    status?: TransactionStatus;
+    member?: string;
+  },
+) {
+  requireEditPermission(actor, "criar transferências entre contas");
+  assertValidISODate(input.date);
+
+  const absCents = Math.abs(toCents(input.amount));
+  if (absCents <= 0) {
+    throw new DomainError("O valor da transferência deve ser maior que zero.");
+  }
+
+  const state = await loadState(supabase, actor, { includeTransactions: false });
+  const srcAcc = resolveAccount(state.accounts, {
+    account_id: input.source_account_id,
+    account_name: input.source_account_name,
+  });
+  const dstAcc = resolveAccount(state.accounts, {
+    account_id: input.destination_account_id,
+    account_name: input.destination_account_name,
+  });
+
+  if (srcAcc.id === dstAcc.id) {
+    throw new DomainError("A conta de origem e a conta de destino devem ser diferentes.");
+  }
+
+  const outCat = await getOrCreateTransferCategoryServer(supabase, actor, state.categories, "expense");
+  const inCat = await getOrCreateTransferCategoryServer(supabase, actor, state.categories, "income");
+
+  const todayStr = getTodaySaoPaulo();
+  const status: TransactionStatus = input.status ?? (input.date <= todayStr ? "confirmed" : "planned");
+  const member = normalizeMember(input.member);
+  const description = (input.description && String(input.description).trim())
+    ? String(input.description).trim()
+    : `Transferência: ${srcAcc.name} → ${dstAcc.name}`;
+  const groupId = generatePrefixedId("trf");
+
+  const { created } = await commitTransactionBatchRpc(
+    supabase,
+    actor,
+    [],
+    [
+      {
+        id: generatePrefixedId("tx"),
+        account_id: srcAcc.id,
+        category_id: outCat.id,
+        description,
+        amount: fromCents(-absCents),
+        date: input.date,
+        status,
+        member,
+        transfer_group_id: groupId,
+      },
+      {
+        id: generatePrefixedId("tx"),
+        account_id: dstAcc.id,
+        category_id: inCat.id,
+        description,
+        amount: fromCents(absCents),
+        date: input.date,
+        status,
+        member,
+        transfer_group_id: groupId,
+      },
+    ],
+  );
+
+  const outgoing = created.find((t) => t.amount < 0) || created[0];
+  const incoming = created.find((t) => t.amount > 0) || created[1];
+
+  return {
+    is_transfer: true,
+    transfer_group_id: groupId,
+    amount: fromCents(absCents),
+    date: input.date,
+    status,
+    source_account: srcAcc.name,
+    destination_account: dstAcc.name,
+    outgoing: formatTransactionCompact(outgoing, {
+      account_name: srcAcc.name,
+      category_name: outCat.name,
+    }),
+    incoming: formatTransactionCompact(incoming, {
+      account_name: dstAcc.name,
+      category_name: inCat.name,
+    }),
+  };
+}
+
+// ============================================================================
+// Block 1: Atomic Batch Creation (1..50 items, dry_run default true, structured errors)
+// ============================================================================
+
+export async function createTransactionsBatchOp(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  input: {
+    items: Array<{
+      description: string;
+      amount: number;
+      date: string;
+      account_id?: string;
+      account_name?: string;
+      category_id?: string;
+      category_name?: string;
+      category_type?: CategoryType;
+      status?: TransactionStatus;
+      member?: string;
+    }>;
+    dry_run?: boolean;
+  },
+) {
+  requireEditPermission(actor, "criar lançamentos em lote");
+  const items = input.items || [];
+  if (items.length === 0) {
+    throw new DomainError("Informe ao menos 1 item em 'items'.");
+  }
+  if (items.length > 50) {
+    throw new DomainError("Limite máximo de 50 lançamentos por chamada em lote.");
+  }
+
+  const dryRun = input.dry_run !== false;
+  const state = await loadState(supabase, actor);
+  const todayStr = getTodaySaoPaulo();
+
+  const validationErrors: Array<{ index: number; field: string; code: string; message: string }> = [];
+  const prepared: Array<{
+    index: number;
+    payload: RpcCreationPayload;
+    account_name: string;
+    category_name: string;
+    category_type: CategoryType;
+    possible_duplicates: Array<{ id: string; date: string; description: string; amount: number }>;
+  }> = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const desc = String(it.description || "").trim();
+    if (!desc) {
+      validationErrors.push({
+        index: i,
+        field: "description",
+        code: "REQUIRED",
+        message: "A descrição é obrigatória.",
+      });
+      continue;
+    }
+
+    if (!isValidISODate(it.date)) {
+      validationErrors.push({
+        index: i,
+        field: "date",
+        code: "INVALID_DATE",
+        message: `Data inválida "${it.date}". Use AAAA-MM-DD.`,
+      });
+      continue;
+    }
+
+    let rawCents: number;
+    try {
+      rawCents = toCents(it.amount);
+    } catch (e) {
+      validationErrors.push({
+        index: i,
+        field: "amount",
+        code: "INVALID_AMOUNT",
+        message: e instanceof Error ? e.message : "Valor inválido.",
+      });
+      continue;
+    }
+    if (rawCents === 0) {
+      validationErrors.push({
+        index: i,
+        field: "amount",
+        code: "ZERO_AMOUNT",
+        message: "O valor deve ser diferente de zero.",
+      });
+      continue;
+    }
+
+    let account: AccountRow;
+    try {
+      account = resolveAccount(state.accounts, {
+        account_id: it.account_id,
+        account_name: it.account_name,
+      });
+    } catch (e) {
+      validationErrors.push({
+        index: i,
+        field: it.account_id ? "account_id" : "account_name",
+        code: "ACCOUNT_NOT_FOUND",
+        message: e instanceof Error ? e.message : "Conta inválida.",
+      });
+      continue;
+    }
+
+    let category: CategoryRow;
+    try {
+      const preferredType: CategoryType | undefined =
+        it.category_type ?? (it.amount < 0 ? "expense" : undefined);
+      category = resolveCategory(state.categories, {
+        category_id: it.category_id,
+        category_name: it.category_name,
+        preferred_type: preferredType,
+      });
+    } catch (e) {
+      validationErrors.push({
+        index: i,
+        field: it.category_id ? "category_id" : "category_name",
+        code: "CATEGORY_NOT_FOUND",
+        message: e instanceof Error ? e.message : "Categoria inválida.",
+      });
+      continue;
+    }
+
+    let member: MemberName;
+    try {
+      member = normalizeMember(it.member);
+    } catch (e) {
+      validationErrors.push({
+        index: i,
+        field: "member",
+        code: "INVALID_MEMBER",
+        message: e instanceof Error ? e.message : "Responsável inválido.",
+      });
+      continue;
+    }
+
+    const absCents = Math.abs(rawCents);
+    const signedCents = category.type === "income" ? absCents : -absCents;
+    const signedAmount = fromCents(signedCents);
+    const status: TransactionStatus = it.status ?? (it.date <= todayStr ? "confirmed" : "planned");
+
+    const possibleDuplicates = state.activeTransactions
+      .filter(
+        (t) =>
+          !t.transfer_group_id &&
+          t.account_id === account.id &&
+          t.date === it.date &&
+          toCents(t.amount) === signedCents,
+      )
+      .slice(0, 3)
+      .map((t) => ({
+        id: t.id,
+        date: t.date,
+        description: t.description,
+        amount: t.amount,
+      }));
+
+    prepared.push({
+      index: i,
+      payload: {
+        id: generatePrefixedId("tx"),
+        account_id: account.id,
+        category_id: category.id,
+        description: desc,
+        amount: signedAmount,
+        date: it.date,
+        status,
+        member,
+      },
+      account_name: account.name,
+      category_name: category.name,
+      category_type: category.type,
+      possible_duplicates: possibleDuplicates,
+    });
+  }
+
+  if (validationErrors.length > 0) {
+    return {
+      ok: false,
+      dry_run: dryRun,
+      committed: false,
+      valid_count: prepared.length,
+      error_count: validationErrors.length,
+      errors: validationErrors,
+      message: "Nenhum lançamento foi gravado porque há erros de validação no lote. Corrija os itens indicados e tente novamente.",
+    };
+  }
+
+  let totalIncomeCents = 0;
+  let totalExpenseCents = 0;
+  const impactByAccount = new Map<string, { account_name: string; net_cents: number; count: number }>();
+
+  for (const p of prepared) {
+    const c = toCents(p.payload.amount);
+    if (c > 0) totalIncomeCents += c;
+    else totalExpenseCents += Math.abs(c);
+
+    const accEntry = impactByAccount.get(p.payload.account_id) || {
+      account_name: p.account_name,
+      net_cents: 0,
+      count: 0,
+    };
+    accEntry.net_cents += c;
+    accEntry.count++;
+    impactByAccount.set(p.payload.account_id, accEntry);
+  }
+
+  const duplicateWarnings = prepared
+    .filter((p) => p.possible_duplicates.length > 0)
+    .map((p) => ({
+      index: p.index,
+      description: p.payload.description,
+      date: p.payload.date,
+      amount: p.payload.amount,
+      existing_matches: p.possible_duplicates,
+    }));
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dry_run: true,
+      committed: false,
+      items_count: prepared.length,
+      total_income: fromCents(totalIncomeCents),
+      total_expense: fromCents(totalExpenseCents),
+      net_impact: fromCents(totalIncomeCents - totalExpenseCents),
+      impact_by_account: Array.from(impactByAccount.values()).map((a) => ({
+        account_name: a.account_name,
+        count: a.count,
+        net_impact: fromCents(a.net_cents),
+      })),
+      duplicate_warnings: duplicateWarnings,
+      preview: prepared.map((p) => ({
+        index: p.index,
+        date: p.payload.date,
+        description: p.payload.description,
+        amount: p.payload.amount,
+        status: p.payload.status,
+        member: p.payload.member,
+        account_name: p.account_name,
+        category_name: p.category_name,
+      })),
+    };
+  }
+
+  const { created } = await commitTransactionBatchRpc(
+    supabase,
+    actor,
+    [],
+    prepared.map((p) => p.payload),
+  );
+
+  const metaById = new Map(prepared.map((p) => [p.payload.id, p]));
+  return {
+    ok: true,
+    dry_run: false,
+    committed: true,
+    created_count: created.length,
+    total_income: fromCents(totalIncomeCents),
+    total_expense: fromCents(totalExpenseCents),
+    net_impact: fromCents(totalIncomeCents - totalExpenseCents),
+    transactions: created.map((tx) => {
+      const m = metaById.get(tx.id);
+      return formatTransactionCompact(tx, {
+        account_name: m?.account_name,
+        category_name: m?.category_name,
+      });
+    }),
+  };
+}
+
+// ============================================================================
+// Block 1: Period Aggregated Report (No 100-row truncation, exact centavos)
+// ============================================================================
+
+export async function computePeriodReport(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  input: {
+    start_date?: string;
+    end_date?: string;
+    status?: "all" | TransactionStatus;
+    account_id?: string;
+    account_name?: string;
+    category_id?: string;
+    category_name?: string;
+    member?: string;
+  },
+) {
+  const todayStr = getTodaySaoPaulo();
+  const [curYear, curMonth] = todayStr.split("-").map(Number);
+
+  const defaultStartDt = new Date(Date.UTC(curYear, curMonth - 6, 1));
+  const defaultEndDt = new Date(Date.UTC(curYear, curMonth, 0));
+  const startDate = input.start_date ||
+    `${defaultStartDt.getUTCFullYear()}-${String(defaultStartDt.getUTCMonth() + 1).padStart(2, "0")}-01`;
+  const endDate = input.end_date ||
+    `${defaultEndDt.getUTCFullYear()}-${String(defaultEndDt.getUTCMonth() + 1).padStart(2, "0")}-${String(defaultEndDt.getUTCDate()).padStart(2, "0")}`;
+
+  assertValidISODate(startDate, "start_date");
+  assertValidISODate(endDate, "end_date");
+  if (startDate > endDate) {
+    throw new DomainError("start_date deve ser anterior ou igual a end_date.");
+  }
+
+  const state = await loadState(supabase, actor);
+  const accMap = new Map(state.accounts.map((a) => [a.id, a.name]));
+  const catMap = new Map(state.categories.map((c) => [c.id, c]));
+
+  let txs = state.activeTransactions.filter((t) => t.date >= startDate && t.date <= endDate);
+
+  if (input.status && input.status !== "all") {
+    txs = txs.filter((t) => t.status === input.status);
+  }
+  if (input.account_id) {
+    txs = txs.filter((t) => t.account_id === input.account_id);
+  }
+  if (input.account_name) {
+    const needle = normalizeName(input.account_name);
+    txs = txs.filter((t) => normalizeName(accMap.get(t.account_id) || "").includes(needle));
+  }
+  if (input.category_id) {
+    txs = txs.filter((t) => t.category_id === input.category_id);
+  }
+  if (input.category_name) {
+    const needle = normalizeName(input.category_name);
+    txs = txs.filter((t) =>
+      normalizeName(catMap.get(t.category_id)?.name || "").includes(needle)
+    );
+  }
+  if (input.member) {
+    const needle = normalizeName(input.member);
+    txs = txs.filter((t) => normalizeName(t.member) === needle);
+  }
+
+  let totalIncomeCents = 0;
+  let totalExpenseCents = 0;
+  let totalTransfersMovedCents = 0;
+  let reconciliationAdjustCents = 0;
+  let operationalCount = 0;
+  const seenTransferGroups = new Set<string>();
+
+  const monthBuckets = new Map<string, { income: number; expense: number; count: number }>();
+  const categoryBuckets = new Map<
+    string,
+    { name: string; type: CategoryType; cents: number; count: number }
+  >();
+  const memberBuckets = new Map<string, { income: number; expense: number; count: number }>();
+  const catByMonth = new Map<string, Map<string, number>>();
+
+  for (const t of txs) {
+    const c = toCents(t.amount);
+    if (t.transfer_group_id) {
+      if (!seenTransferGroups.has(t.transfer_group_id)) {
+        seenTransferGroups.add(t.transfer_group_id);
+        totalTransfersMovedCents += Math.abs(c);
+      }
+      continue;
+    }
+
+    const cat = catMap.get(t.category_id);
+    const catName = cat ? cat.name : "Sem Categoria";
+    if (normalizeName(catName) === "ajuste de conciliacao") {
+      reconciliationAdjustCents += c;
+      continue;
+    }
+
+    operationalCount++;
+    if (c > 0) totalIncomeCents += c;
+    else if (c < 0) totalExpenseCents += Math.abs(c);
+
+    const monthKey = t.date.slice(0, 7);
+    const mb = monthBuckets.get(monthKey) || { income: 0, expense: 0, count: 0 };
+    if (c > 0) mb.income += c;
+    else if (c < 0) mb.expense += Math.abs(c);
+    mb.count++;
+    monthBuckets.set(monthKey, mb);
+
+    const catType: CategoryType = cat?.type || (c >= 0 ? "income" : "expense");
+    const catKey = `${catType}::${normalizeName(catName)}`;
+    const cb = categoryBuckets.get(catKey) || { name: catName, type: catType, cents: 0, count: 0 };
+    cb.cents += Math.abs(c);
+    cb.count++;
+    categoryBuckets.set(catKey, cb);
+
+    if (c < 0) {
+      if (!catByMonth.has(monthKey)) catByMonth.set(monthKey, new Map());
+      const mCats = catByMonth.get(monthKey)!;
+      mCats.set(catName, (mCats.get(catName) || 0) + Math.abs(c));
+    }
+
+    const mem = t.member || "Casal";
+    const mm = memberBuckets.get(mem) || { income: 0, expense: 0, count: 0 };
+    if (c > 0) mm.income += c;
+    else if (c < 0) mm.expense += Math.abs(c);
+    mm.count++;
+    memberBuckets.set(mem, mm);
+  }
+
+  const sortedMonths = Array.from(monthBuckets.keys()).sort();
+  const byMonth = sortedMonths.map((month, idx) => {
+    const cur = monthBuckets.get(month)!;
+    const prev = idx > 0 ? monthBuckets.get(sortedMonths[idx - 1])! : null;
+    const expenseDeltaPct = prev && prev.expense > 0
+      ? Math.round(((cur.expense - prev.expense) / prev.expense) * 1000) / 10
+      : null;
+    return {
+      month,
+      income: fromCents(cur.income),
+      expense: fromCents(cur.expense),
+      net: fromCents(cur.income - cur.expense),
+      count: cur.count,
+      expense_delta_vs_prev_pct: expenseDeltaPct,
+    };
+  });
+
+  const byCategory = Array.from(categoryBuckets.values())
+    .map((e) => {
+      const denom = e.type === "income" ? totalIncomeCents : totalExpenseCents;
+      return {
+        category_name: e.name,
+        type: e.type,
+        total: fromCents(e.cents),
+        share_pct: denom > 0 ? Math.round((e.cents / denom) * 1000) / 10 : 0,
+        count: e.count,
+      };
+    })
+    .sort((a, b) => b.total - a.total);
+
+  const byMember = Array.from(memberBuckets.entries())
+    .map(([member, m]) => ({
+      member,
+      income: fromCents(m.income),
+      expense: fromCents(m.expense),
+      net: fromCents(m.income - m.expense),
+      count: m.count,
+    }))
+    .sort((a, b) => (b.income + b.expense) - (a.income + a.expense));
+
+  let topVariations: Array<{
+    category_name: string;
+    previous_month: string;
+    latest_month: string;
+    previous_expense: number;
+    latest_expense: number;
+    delta_amount: number;
+    delta_pct: number | null;
+  }> = [];
+
+  if (sortedMonths.length >= 2) {
+    const prevMonth = sortedMonths[sortedMonths.length - 2];
+    const latestMonth = sortedMonths[sortedMonths.length - 1];
+    const prevMap = catByMonth.get(prevMonth) || new Map<string, number>();
+    const latestMap = catByMonth.get(latestMonth) || new Map<string, number>();
+    const allCats = new Set<string>([...prevMap.keys(), ...latestMap.keys()]);
+
+    topVariations = Array.from(allCats)
+      .map((catName) => {
+        const prevC = prevMap.get(catName) || 0;
+        const latestC = latestMap.get(catName) || 0;
+        const diffC = latestC - prevC;
+        return {
+          category_name: catName,
+          previous_month: prevMonth,
+          latest_month: latestMonth,
+          previous_expense: fromCents(prevC),
+          latest_expense: fromCents(latestC),
+          delta_amount: fromCents(diffC),
+          delta_pct: prevC > 0 ? Math.round((diffC / prevC) * 1000) / 10 : null,
+        };
+      })
+      .filter((v) => v.delta_amount !== 0)
+      .sort((a, b) => Math.abs(b.delta_amount) - Math.abs(a.delta_amount))
+      .slice(0, 10);
+  }
+
+  return {
+    period: { start_date: startDate, end_date: endDate, status_filter: input.status || "all" },
+    totals: {
+      income: fromCents(totalIncomeCents),
+      expense: fromCents(totalExpenseCents),
+      net: fromCents(totalIncomeCents - totalExpenseCents),
+      transfers_moved: fromCents(totalTransfersMovedCents),
+      reconciliation_adjustments: fromCents(reconciliationAdjustCents),
+      operational_transactions_count: operationalCount,
+    },
+    by_month: byMonth,
+    by_category: byCategory.slice(0, 30),
+    by_member: byMember,
+    top_variations: topVariations,
+  };
+}
+
+// ============================================================================
+// Block 1: Export Data (CSV PT-BR or JSON, cursor-paginated)
+// ============================================================================
+
+export function encodeTxCursor(date: string, id: string): string {
+  return btoa(`${date}|${id}`);
+}
+
+export function decodeTxCursor(cursor: string): { date: string; id: string } {
+  try {
+    const decoded = atob(cursor);
+    const sepIdx = decoded.indexOf("|");
+    if (sepIdx <= 0) throw new Error("invalid");
+    const date = decoded.slice(0, sepIdx);
+    const id = decoded.slice(sepIdx + 1);
+    if (!isValidISODate(date) || !id) throw new Error("invalid");
+    return { date, id };
+  } catch {
+    throw new DomainError("Cursor de paginação inválido.");
+  }
+}
+
+export async function exportDataOp(
+  supabase: SupabaseClient,
+  actor: ActorContext,
+  input: {
+    format?: "csv" | "json";
+    start_date?: string;
+    end_date?: string;
+    account_id?: string;
+    account_name?: string;
+    category_id?: string;
+    category_name?: string;
+    member?: string;
+    status?: TransactionStatus;
+    include_transfers?: boolean;
+    include_metadata?: boolean;
+    cursor?: string;
+    limit?: number;
+  },
+) {
+  if (input.start_date) assertValidISODate(input.start_date, "start_date");
+  if (input.end_date) assertValidISODate(input.end_date, "end_date");
+
+  const format = input.format || "csv";
+  const state = await loadState(supabase, actor, {
+    includeScenarios: format === "json" && input.include_metadata === true,
+  });
+  const accMap = new Map(state.accounts.map((a) => [a.id, a.name]));
+  const catMap = new Map(state.categories.map((c) => [c.id, c]));
+
+  let txs = [...state.activeTransactions];
+  if (input.include_transfers === false) {
+    txs = txs.filter((t) => !t.transfer_group_id);
+  }
+  if (input.start_date) txs = txs.filter((t) => t.date >= input.start_date!);
+  if (input.end_date) txs = txs.filter((t) => t.date <= input.end_date!);
+  if (input.account_id) txs = txs.filter((t) => t.account_id === input.account_id);
+  if (input.account_name) {
+    const needle = normalizeName(input.account_name);
+    txs = txs.filter((t) => normalizeName(accMap.get(t.account_id) || "").includes(needle));
+  }
+  if (input.category_id) txs = txs.filter((t) => t.category_id === input.category_id);
+  if (input.category_name) {
+    const needle = normalizeName(input.category_name);
+    txs = txs.filter((t) =>
+      normalizeName(catMap.get(t.category_id)?.name || "").includes(needle)
+    );
+  }
+  if (input.status) txs = txs.filter((t) => t.status === input.status);
+  if (input.member) {
+    const needle = normalizeName(input.member);
+    txs = txs.filter((t) => normalizeName(t.member) === needle);
+  }
+
+  // Strict UTF-16 code-point descending sort matching cursor '<' comparison exactly
+  txs.sort((a, b) =>
+    b.date > a.date ? 1 : b.date < a.date ? -1 : (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
+  );
+  const totalMatched = txs.length;
+
+  let afterCursor = txs;
+  if (input.cursor) {
+    const c = decodeTxCursor(input.cursor);
+    afterCursor = txs.filter(
+      (t) => t.date < c.date || (t.date === c.date && t.id < c.id),
+    );
+  }
+
+  const maxCap = format === "csv" ? 200 : 100;
+  const cap = Math.max(1, Math.min(maxCap, input.limit ?? (format === "csv" ? 100 : 50)));
+  const page = afterCursor.slice(0, cap);
+  const hasMore = afterCursor.length > page.length;
+  const nextCursor = hasMore && page.length > 0
+    ? encodeTxCursor(page[page.length - 1].date, page[page.length - 1].id)
+    : null;
+
+  if (format === "csv") {
+    const escapeCsv = (val: string) => {
+      const safe = /^[\s]*[=+\-@]|^[\t\r\n]/.test(val) ? `'${val}` : val;
+      return /[;"\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+    };
+    const header = "Data;Descricao;Valor;Categoria;Conta;Responsável;Status;Tipo";
+    const lines = [header];
+    for (const tx of page) {
+      const dateBr = tx.date.split("-").reverse().join("/");
+      const amountBr = Number(tx.amount).toFixed(2).replace(".", ",");
+      const catName = catMap.get(tx.category_id)?.name || "Sem Categoria";
+      const accName = accMap.get(tx.account_id) || "Sem Conta";
+      const statusPt = tx.status === "confirmed" ? "Confirmado" : "Planejado";
+      const typePt = tx.transfer_group_id
+        ? "Transferência"
+        : (tx.amount >= 0 ? "Receita" : "Despesa");
+      lines.push([
+        escapeCsv(dateBr),
+        escapeCsv(tx.description),
+        amountBr,
+        escapeCsv(catName),
+        escapeCsv(accName),
+        escapeCsv(tx.member || "Casal"),
+        escapeCsv(statusPt),
+        escapeCsv(typePt),
+      ].join(";"));
+    }
+    return {
+      format: "csv",
+      total_matched: totalMatched,
+      returned: page.length,
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      csv: lines.join("\n"),
+    };
+  }
+
+  return {
+    format: "json",
+    exported_at: new Date().toISOString(),
+    total_matched: totalMatched,
+    returned: page.length,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    ...(input.include_metadata
+      ? {
+        accounts: state.accounts.map((a) => formatAccountForActor(a, actor)),
+        categories: state.categories.map((c) => ({
+          id: c.id,
+          name: c.name,
+          type: c.type,
+          is_active: c.is_active,
+        })),
+        scenarios: state.scenarios.map((s) => ({
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          archived_at: s.archived_at,
+        })),
+      }
+      : {}),
+    transactions: page.map((t) =>
+      formatTransactionCompact(t, {
+        account_name: accMap.get(t.account_id) || "Sem Conta",
+        category_name: catMap.get(t.category_id)?.name || "Sem Categoria",
+      })
+    ),
   };
 }

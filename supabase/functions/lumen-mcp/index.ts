@@ -23,8 +23,14 @@ import {
   assertValidISODate,
   buildRecurringSeries,
   computeFinancialSummary,
+  computePeriodReport,
   confirmTransactionOp,
   createTransactionOp,
+  createTransactionsBatchOp,
+  createTransferOp,
+  decodeTxCursor,
+  encodeTxCursor,
+  exportDataOp,
   formatTransactionCompact,
   fromCents,
   getTodaySaoPaulo,
@@ -43,6 +49,7 @@ import {
   toCents,
   updateRecurringBatchOp,
   updateTransactionOp,
+  withIdempotency,
 } from "./domain.ts";
 
 const MAX_BODY_BYTES = 512 * 1024; // 512 KiB hard streaming cap
@@ -196,26 +203,44 @@ const monthSchema = z
 const memberSchema = z.string().min(1).max(40);
 const statusSchema = z.enum(["planned", "confirmed"]);
 const categoryTypeSchema = z.enum(["income", "expense"]);
+const idempotencyKeySchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .describe("Opcional: chave única por operação (ex.: UUID) para evitar duplicação em caso de retry após timeout.");
 
 const LUMEN_MCP_INSTRUCTIONS = [
   "Você está conectado ao Lumen — Controlador Financeiro Pessoal (fluxo de caixa diário + horizonte de 30 dias).",
   "REGRAS DE OURO PARA ORGANIZAR OS DADOS:",
   "1. Antes de criar contas/categorias ou lançar, consulte list_accounts_and_categories para reutilizar os nomes já cadastrados sem duplicar.",
-  "2. Cartões de crédito e contas fixas funcionam como séries recorrentes mensais agrupadas por (descrição, responsável, categoria, conta, tipo). Sempre chame list_recurring_series primeiro para obter o series_key exato.",
-  "3. Compras parceladas (Nx): use plan_or_apply_installments primeiro com dry_run: true, mostre o resumo mês a mês ao usuário e só chame com dry_run: false após confirmação.",
-  "4. Conciliação bancária: sempre chame reconcile_account_balance com dry_run: true primeiro. Se houver pendências vencidas (overdue_planned_items), avise o usuário antes de aplicar o Ajuste de Conciliação (dry_run: false).",
-  "5. Proteção de histórico: nunca passe allow_confirmed: true sem confirmação explícita do usuário; sempre confirme antes de chamar soft_delete_transaction.",
-  "6. Consultas de gastos/totais: use search_transactions (que já devolve total_income, total_expense e by_category em centavos exatos) em vez de somar manualmente.",
-  "7. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
+  "2. Movimentações entre contas próprias (ex.: Conta Corrente → Reserva, Banco A → Banco B): use SEMPRE create_transfer (nunca lance despesa + receita separadas), para não distorcer receitas/despesas.",
+  "3. Vários lançamentos de uma vez, foto de nota fiscal/extrato ou áudio com múltiplos gastos: extraia os itens, chame create_transactions_batch com dry_run: true, apresente o resumo (incluindo alertas de duplicados) e só grave com dry_run: false + idempotency_key após confirmação explícita do usuário.",
+  "4. Cartões de crédito e contas fixas funcionam como séries recorrentes mensais agrupadas por (descrição, responsável, categoria, conta, tipo). Sempre chame list_recurring_series primeiro para obter o series_key exato.",
+  "5. Compras parceladas (Nx): use plan_or_apply_installments primeiro com dry_run: true, mostre o resumo mês a mês ao usuário e só chame com dry_run: false após confirmação.",
+  "6. Conciliação bancária: sempre chame reconcile_account_balance com dry_run: true primeiro. Se houver pendências vencidas (overdue_planned_items), avise o usuário antes de aplicar o Ajuste de Conciliação (dry_run: false).",
+  "7. Proteção de histórico e retries: nunca passe allow_confirmed: true sem confirmação explícita; sempre confirme antes de chamar soft_delete_transaction; envie idempotency_key nas escritas para evitar duplicação em retries.",
+  "8. Análises históricas, comparativos mensais e totais de período longo: use get_period_report (que agrega tudo em centavos exatos sem limite de 100 linhas). Para listar itens individuais além de 100, use search_transactions com cursor.",
+  "9. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
 ].join("\n");
 
 const LUMEN_PLAYBOOK_GUIDE = {
   methodology: {
     decision_margin: "Menor saldo consolidado projetado nos próximos 30 dias. Se positivo, é a folga segura para gastar/poupar hoje; se negativo, indica estouro futuro.",
     status_rules: "Use 'planned' para previsões futuras (salários, faturas, boletos) e 'confirmed' quando efetivado no banco. Lançamentos novos <= hoje nascem 'confirmed'; futuros nascem 'planned'.",
+    transfers_rule: "Use create_transfer para transferir entre contas próprias. As duas pernas ficam vinculadas por transfer_group_id: atualizam saldos individuais, anulam-se no consolidado e ficam fora dos gráficos de receitas e despesas.",
     append_only_audit: "Nenhuma edição ou exclusão apaga histórico: tudo cria versão N+1 auditável e restaurável via restore_transaction.",
   },
   workflows: {
+    receipt_photo_and_voice_batch: [
+      "Quando o usuário enviar foto de recibo/cupom/extrato ou áudio descrevendo vários gastos, extraia data, descrição, valor, conta e categoria de cada item.",
+      "Consulte list_accounts_and_categories para mapear para as contas e categorias existentes.",
+      "Chame create_transactions_batch(..., dry_run: true) para validar todos os itens e detectar possíveis duplicados sem gravar nada.",
+      "Mostre o resumo organizado ao usuário e, somente após o 'ok', chame create_transactions_batch(..., dry_run: false, idempotency_key: '<chave-unica>').",
+    ],
+    transfers: [
+      "Para mover saldo entre duas contas do Lumen (ex.: Conta Corrente → Reserva), chame create_transfer(source_account_name, destination_account_name, amount, date).",
+      "Editar, confirmar, excluir ou restaurar qualquer perna via update_transaction / confirm_transaction / soft_delete_transaction / restore_transaction sincroniza automaticamente as duas contas.",
+    ],
     credit_cards_and_installments: [
       "Mantenha 1 série mensal por cartão + responsável (ex.: 'Nubank' Casal, 'Santander' Paula) na categoria 'Cartão de Crédito'.",
       "Chame list_recurring_series(query='nome do cartão') para obter o series_key.",
@@ -227,6 +252,10 @@ const LUMEN_PLAYBOOK_GUIDE = {
       "Verifique overdue_planned_items: muitas vezes a diferença é apenas uma conta vencida ainda 'planned' que deve ser confirmada com confirm_transaction.",
       "Se ainda restar diferença real, peça confirmação e chame dry_run: false para criar um 'Ajuste de Conciliação' confirmado (isolado dos gráficos de gastos).",
     ],
+    reports_and_export: [
+      "Use get_period_report para comparativos de 3/6/12 meses, evolução mês a mês, maiores variações de categoria e divisão por responsável (sem truncar em 100 lançamentos).",
+      "Use export_data(format='csv' | 'json') para gerar exportação pronta para planilha Excel ou JSON paginado.",
+    ],
     scenarios: [
       "Use cenários para simular projetos/compras grandes (ex.: viagem, troca de carro) sem sujar o fluxo real.",
       "Somente quando decidido, promova itens rascunho com promote_scenario_items.",
@@ -234,6 +263,7 @@ const LUMEN_PLAYBOOK_GUIDE = {
   },
   safety_rules: [
     "Sempre informe valores positivos em reais nas tools de escrita — o sinal (+/-) é aplicado automaticamente conforme o tipo da categoria.",
+    "Sempre envie idempotency_key em chamadas de escrita (dry_run: false) para proteger contra duplicações em caso de retry por timeout.",
     "Respeite a trava de itens 'confirmed': só envie allow_confirmed: true após aprovação explícita do usuário.",
     "Usuários 'viewer' têm acesso somente leitura; contas privadas (allowed_emails) são filtradas automaticamente.",
   ],
@@ -262,7 +292,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
   const server = new McpServer(
     {
       name: "lumen-financial-controller",
-      version: "1.3.0",
+      version: "1.4.0",
     },
     {
       instructions: LUMEN_MCP_INSTRUCTIONS,
@@ -403,9 +433,9 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
   server.registerTool(
     "search_transactions",
     {
-      title: "Buscar lançamentos com totais por categoria",
+      title: "Buscar lançamentos com totais e paginação por cursor",
       description:
-        "Busca lançamentos ativos (contas ativas e acessíveis) com filtros de período, conta, categoria, tipo (income/expense), status, membro e texto. Retorna total de receitas, despesas, saldo líquido e resumo agrupado por categoria.",
+        "Busca lançamentos ativos (contas ativas e acessíveis) com filtros de período, conta, categoria, tipo (income/expense/transfer), status, membro e texto. Retorna total de receitas, despesas (sem distorção por transferências), saldo líquido, resumo por categoria e paginação por cursor (next_cursor).",
       inputSchema: z.object({
         start_date: isoDateSchema.optional().describe("Data inicial inclusive (AAAA-MM-DD)."),
         end_date: isoDateSchema.optional().describe("Data final inclusive (AAAA-MM-DD)."),
@@ -413,17 +443,28 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         account_name: z.string().optional().describe("Filtrar por nome parcial da conta."),
         category_id: z.string().optional().describe("Filtrar por ID da categoria."),
         category_name: z.string().optional().describe("Filtrar por nome parcial da categoria."),
-        type: categoryTypeSchema.optional().describe("Filtrar por 'income' (receitas) ou 'expense' (despesas)."),
+        type: z
+          .enum(["income", "expense", "transfer"])
+          .optional()
+          .describe("Filtrar por 'income' (receitas), 'expense' (despesas) ou 'transfer' (transferências)."),
         status: statusSchema.optional().describe("Filtrar por 'planned' ou 'confirmed'."),
         member: memberSchema.optional().describe("Filtrar por responsável (ex.: 'Casal', 'Paula', 'Alcides')."),
         query: z.string().optional().describe("Texto parcial na descrição."),
+        include_transfers: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true. Defina false para ocultar transferências entre contas."),
+        cursor: z
+          .string()
+          .optional()
+          .describe("Cursor retornado em next_cursor para avançar além da página atual."),
         limit: z
           .number()
           .int()
           .min(1)
           .max(100)
           .optional()
-          .describe("Máximo de lançamentos retornados (1 a 100). Padrão: 25."),
+          .describe("Máximo de lançamentos por página (1 a 100). Padrão: 25."),
       }),
       annotations: READ_ANNOTATIONS,
     },
@@ -437,6 +478,9 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         const catMap = new Map(state.categories.map((c) => [c.id, c]));
 
         let txs = [...state.activeTransactions];
+        if (args.include_transfers === false) {
+          txs = txs.filter((t) => !t.transfer_group_id);
+        }
         if (args.start_date) txs = txs.filter((t) => t.date >= args.start_date!);
         if (args.end_date) txs = txs.filter((t) => t.date <= args.end_date!);
         if (args.account_id) txs = txs.filter((t) => t.account_id === args.account_id);
@@ -451,8 +495,9 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
             normalizeName(catMap.get(t.category_id)?.name || "").includes(needle)
           );
         }
-        if (args.type === "income") txs = txs.filter((t) => t.amount > 0);
-        if (args.type === "expense") txs = txs.filter((t) => t.amount < 0);
+        if (args.type === "income") txs = txs.filter((t) => !t.transfer_group_id && t.amount > 0);
+        if (args.type === "expense") txs = txs.filter((t) => !t.transfer_group_id && t.amount < 0);
+        if (args.type === "transfer") txs = txs.filter((t) => Boolean(t.transfer_group_id));
         if (args.status) txs = txs.filter((t) => t.status === args.status);
         if (args.member) {
           const needleMember = normalizeName(args.member);
@@ -463,14 +508,26 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           txs = txs.filter((t) => normalizeName(t.description).includes(needle));
         }
 
-        txs.sort((a, b) => b.date.localeCompare(a.date) || b.updated_at.localeCompare(a.updated_at));
+        // Strict UTF-16 code-point descending sort matching cursor '<' comparison exactly
+        txs.sort((a, b) =>
+          b.date > a.date ? 1 : b.date < a.date ? -1 : (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
+        );
 
         let incomeCents = 0;
         let expenseCents = 0;
+        let transfersMovedCents = 0;
+        const seenTransferGroups = new Set<string>();
         const catTotals = new Map<string, { category_name: string; count: number; cents: number }>();
 
         for (const t of txs) {
           const c = toCents(t.amount);
+          if (t.transfer_group_id) {
+            if (!seenTransferGroups.has(t.transfer_group_id)) {
+              seenTransferGroups.add(t.transfer_group_id);
+              transfersMovedCents += Math.abs(c);
+            }
+            continue;
+          }
           if (c > 0) incomeCents += c;
           else if (c < 0) expenseCents += Math.abs(c);
 
@@ -494,16 +551,30 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           .sort((a, b) => Math.abs(b.total) - Math.abs(a.total))
           .slice(0, 20);
 
+        let afterCursor = txs;
+        if (args.cursor) {
+          const c = decodeTxCursor(args.cursor);
+          afterCursor = txs.filter(
+            (t) => t.date < c.date || (t.date === c.date && t.id < c.id),
+          );
+        }
+
         const cap = args.limit ?? 25;
-        const sliced = txs.slice(0, cap);
+        const sliced = afterCursor.slice(0, cap);
+        const hasMore = afterCursor.length > sliced.length;
+        const nextCursor = hasMore && sliced.length > 0
+          ? encodeTxCursor(sliced[sliced.length - 1].date, sliced[sliced.length - 1].id)
+          : null;
 
         return okResult({
           total_matched: txs.length,
           returned: sliced.length,
-          has_more: txs.length > sliced.length,
+          has_more: hasMore,
+          next_cursor: nextCursor,
           total_income: fromCents(incomeCents),
           total_expense: fromCents(expenseCents),
           net_total: fromCents(incomeCents - expenseCents),
+          transfers_moved: fromCents(transfersMovedCents),
           by_category: byCategory,
           transactions: sliced.map((t) =>
             formatTransactionCompact(t, {
@@ -512,6 +583,71 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
             })
           ),
         });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_period_report",
+    {
+      title: "Relatório agregado por período (mês a mês e categorias)",
+      description:
+        "Calcula relatório financeiro completo de qualquer período (sem truncar em 100 lançamentos): totais de receitas/despesas, evolução mês a mês com variação %, ranking de categorias, divisão por responsável e maiores variações entre os dois últimos meses. Isola transferências e ajustes de conciliação.",
+      inputSchema: z.object({
+        start_date: isoDateSchema.optional().describe("Data inicial AAAA-MM-DD (padrão: 6 meses atrás)."),
+        end_date: isoDateSchema.optional().describe("Data final AAAA-MM-DD (padrão: fim do mês atual)."),
+        status: z
+          .enum(["all", "confirmed", "planned"])
+          .optional()
+          .describe("Filtrar por status: 'all' (padrão), 'confirmed' ou 'planned'."),
+        account_id: z.string().optional(),
+        account_name: z.string().optional(),
+        category_id: z.string().optional(),
+        category_name: z.string().optional(),
+        member: memberSchema.optional(),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await computePeriodReport(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "export_data",
+    {
+      title: "Exportar movimentações e backup (CSV ou JSON)",
+      description:
+        "Exporta movimentações ativas acessíveis em CSV (formato Excel PT-BR com ';') ou JSON (com opção de incluir metadados de contas, categorias e cenários), com paginação segura por cursor.",
+      inputSchema: z.object({
+        format: z.enum(["csv", "json"]).optional().describe("'csv' (padrão) ou 'json'."),
+        start_date: isoDateSchema.optional(),
+        end_date: isoDateSchema.optional(),
+        account_id: z.string().optional(),
+        account_name: z.string().optional(),
+        category_id: z.string().optional(),
+        category_name: z.string().optional(),
+        member: memberSchema.optional(),
+        status: statusSchema.optional(),
+        include_transfers: z.boolean().optional().describe("Padrão: true."),
+        include_metadata: z
+          .boolean()
+          .optional()
+          .describe("Para format='json': inclui listas de contas, categorias e cenários."),
+        cursor: z.string().optional().describe("Cursor retornado em next_cursor para exportar páginas seguintes."),
+        limit: z.number().int().min(1).max(200).optional().describe("Máximo de linhas por página (CSV até 200; JSON até 100)."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await exportDataOp(supabase, actor, args));
       } catch (err) {
         return errorResult(err);
       }
@@ -844,12 +980,117 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           .optional()
           .describe("Opcional: 'planned' ou 'confirmed'. Padrão: confirmed se <= hoje, senão planned."),
         member: memberSchema.optional().describe("Responsável (ex.: 'Casal', 'Paula', 'Alcides'). Padrão: 'Casal'."),
+        idempotency_key: idempotencyKeySchema.optional(),
       }),
       annotations: WRITE_ANNOTATIONS,
     },
     async (args) => {
       try {
-        return okResult(await createTransactionOp(supabase, actor, args));
+        const { idempotency_key, ...payload } = args;
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "create_transaction",
+            idempotency_key,
+            payload,
+            () => createTransactionOp(supabase, actor, payload),
+          ),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_transactions_batch",
+    {
+      title: "Criar múltiplos lançamentos em lote (ACID + prévia)",
+      description:
+        "Cria de 1 a 50 lançamentos numa única transação atômica ACID (ideal para lista de compras, fotos de recibos ou extratos). Usa dry_run: true por padrão para validar tudo, apontar erros estruturados por linha e alertar sobre duplicados antes de gravar (dry_run: false + idempotency_key).",
+      inputSchema: z.object({
+        items: z
+          .array(
+            z.object({
+              description: z.string().min(1).max(200),
+              amount: z.number().describe("Valor em reais (positivo; sinal +/- aplicado pela categoria)."),
+              date: isoDateSchema,
+              account_id: z.string().optional(),
+              account_name: z.string().optional(),
+              category_id: z.string().optional(),
+              category_name: z.string().optional(),
+              category_type: categoryTypeSchema.optional(),
+              status: statusSchema.optional(),
+              member: memberSchema.optional(),
+            }),
+          )
+          .min(1)
+          .max(50)
+          .describe("Lista de 1 a 50 lançamentos."),
+        dry_run: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true (valida e mostra prévia + possíveis duplicados). Envie false após confirmação."),
+        idempotency_key: idempotencyKeySchema.optional(),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        const { idempotency_key, ...payload } = args;
+        if (payload.dry_run !== false) {
+          return okResult(await createTransactionsBatchOp(supabase, actor, payload));
+        }
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "create_transactions_batch",
+            idempotency_key,
+            payload,
+            () => createTransactionsBatchOp(supabase, actor, payload),
+          ),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "create_transfer",
+    {
+      title: "Transferir saldo entre contas próprias",
+      description:
+        "Cria uma transferência vinculada (par atômico origem → destino) que ajusta o saldo de cada conta sem distorcer receitas, despesas ou saldo consolidado.",
+      inputSchema: z.object({
+        source_account_id: z.string().optional().describe("ID da conta de origem."),
+        source_account_name: z.string().optional().describe("Nome da conta de origem."),
+        destination_account_id: z.string().optional().describe("ID da conta de destino."),
+        destination_account_name: z.string().optional().describe("Nome da conta de destino."),
+        amount: z.number().positive("Informe um valor positivo (> 0).").describe("Valor em reais a transferir."),
+        date: isoDateSchema.describe("Data AAAA-MM-DD."),
+        description: z.string().max(200).optional().describe("Descrição opcional (padrão: 'Transferência: Origem → Destino')."),
+        status: statusSchema.optional().describe("Padrão: 'confirmed' se <= hoje, senão 'planned'."),
+        member: memberSchema.optional().describe("Responsável. Padrão: 'Casal'."),
+        idempotency_key: idempotencyKeySchema.optional(),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        const { idempotency_key, ...payload } = args;
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "create_transfer",
+            idempotency_key,
+            payload,
+            () => createTransferOp(supabase, actor, payload),
+          ),
+        );
       } catch (err) {
         return errorResult(err);
       }
@@ -872,6 +1113,10 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         date: isoDateSchema.optional().describe("Nova data AAAA-MM-DD."),
         account_id: z.string().optional().describe("Novo ID da conta."),
         account_name: z.string().optional().describe("Novo nome da conta."),
+        source_account_id: z.string().optional().describe("Para transferências: novo ID da conta de origem."),
+        source_account_name: z.string().optional().describe("Para transferências: novo nome da conta de origem."),
+        destination_account_id: z.string().optional().describe("Para transferências: novo ID da conta de destino."),
+        destination_account_name: z.string().optional().describe("Para transferências: novo nome da conta de destino."),
         category_id: z.string().optional().describe("Novo ID da categoria."),
         category_name: z.string().optional().describe("Novo nome da categoria."),
         category_type: categoryTypeSchema
@@ -1008,12 +1253,23 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           )
           .optional()
           .describe("Lista de novos meses faltantes a criar."),
+        idempotency_key: idempotencyKeySchema.optional(),
       }),
       annotations: WRITE_ANNOTATIONS,
     },
     async (args) => {
       try {
-        return okResult(await updateRecurringBatchOp(supabase, actor, args));
+        const { idempotency_key, ...payload } = args;
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "update_recurring_batch",
+            idempotency_key,
+            payload,
+            () => updateRecurringBatchOp(supabase, actor, payload),
+          ),
+        );
       } catch (err) {
         return errorResult(err);
       }
@@ -1059,12 +1315,26 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           .boolean()
           .optional()
           .describe("Padrão: true (apenas simula mês a mês). Envie false após confirmação para gravar."),
+        idempotency_key: idempotencyKeySchema.optional(),
       }),
       annotations: WRITE_ANNOTATIONS,
     },
     async (args) => {
       try {
-        return okResult(await planOrApplyInstallmentsOp(supabase, actor, args));
+        const { idempotency_key, ...payload } = args;
+        if (payload.dry_run !== false) {
+          return okResult(await planOrApplyInstallmentsOp(supabase, actor, payload));
+        }
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "plan_or_apply_installments",
+            idempotency_key,
+            payload,
+            () => planOrApplyInstallmentsOp(supabase, actor, payload),
+          ),
+        );
       } catch (err) {
         return errorResult(err);
       }
@@ -1093,12 +1363,26 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           .boolean()
           .optional()
           .describe("Padrão: true (prévia sem gravar). Envie false após confirmação para aplicar."),
+        idempotency_key: idempotencyKeySchema.optional(),
       }),
       annotations: WRITE_ANNOTATIONS,
     },
     async (args) => {
       try {
-        return okResult(await reconcileAccountBalanceOp(supabase, actor, args));
+        const { idempotency_key, ...payload } = args;
+        if (payload.dry_run !== false) {
+          return okResult(await reconcileAccountBalanceOp(supabase, actor, payload));
+        }
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "reconcile_account_balance",
+            idempotency_key,
+            payload,
+            () => reconcileAccountBalanceOp(supabase, actor, payload),
+          ),
+        );
       } catch (err) {
         return errorResult(err);
       }

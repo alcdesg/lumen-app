@@ -6,9 +6,18 @@ class TasksPage {
     // Sort pending chronologically (oldest first)
     pendingTxs.sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at));
 
+    // Deduplicate linked transfer legs so a planned transfer shows as 1 row
+    const seenPendingTransfers = new Set();
+    const displayPendingTxs = pendingTxs.filter(t => {
+      if (!t.transfer_group_id) return true;
+      if (seenPendingTransfers.has(t.transfer_group_id)) return false;
+      seenPendingTransfers.add(t.transfer_group_id);
+      return true;
+    });
+
     // Render pending table rows
     let pendingRows = '';
-    if (pendingTxs.length === 0) {
+    if (displayPendingTxs.length === 0) {
       pendingRows = `
         <tr>
           <td colspan="7" class="empty-state" style="padding: 30px 20px; text-align: center;">
@@ -21,13 +30,21 @@ class TasksPage {
         </tr>
       `;
     } else {
-      pendingTxs.forEach(t => {
+      displayPendingTxs.forEach(t => {
+        const isTransfer = Boolean(t.transfer_group_id);
+        const pair = isTransfer ? app.getTransferPair(t.transfer_group_id) : null;
         const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
         const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
         const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
-        const amountClass = t.amount > 0 ? 'amount-in' : 'amount-out';
-        const sign = t.amount > 0 ? '+' : '-';
+        const amountClass = isTransfer ? '' : (t.amount > 0 ? 'amount-in' : 'amount-out');
+        const sign = isTransfer ? '⇄ ' : (t.amount > 0 ? '+' : '-');
         const formattedDate = t.date.split('-').reverse().join('/');
+        const routeHtml = (isTransfer && pair && pair.outgoing && pair.incoming)
+          ? `${escapeHtml((app.accounts.find(a => a.id === pair.outgoing.account_id) || { name: 'Origem' }).name)} → ${escapeHtml((app.accounts.find(a => a.id === pair.incoming.account_id) || { name: 'Destino' }).name)}`
+          : escapeHtml(acc.name);
+        const catBadgeHtml = isTransfer
+          ? `<span class="badge badge-transfer">⇄ Transferência</span>`
+          : `<span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span>`;
 
         const memberName = t.member || 'Casal';
         let memberBadge = '';
@@ -41,18 +58,19 @@ class TasksPage {
           memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(memberName)}</span>`;
         }
 
+        const canMutateRow = !isTransfer || (pair && pair.isComplete);
         pendingRows += `
           <tr data-tx-id="${escapeHtml(t.id)}">
             <td style="font-weight: 500; color: var(--color-warning);">${formattedDate}</td>
             <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
-            <td>${escapeHtml(acc.name)}</td>
+            <td>${catBadgeHtml}</td>
+            <td>${routeHtml}</td>
             <td>${memberBadge}</td>
-            <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
+            <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;${isTransfer ? ' color: var(--accent-secondary);' : ''}">
               ${sign}${formattedAmount}
             </td>
             <td class="row-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
-              ${app.canEdit() ? `
+              ${app.canEdit() ? (canMutateRow ? `
                 <button class="btn btn-primary resolve-confirm-btn" style="padding: 4px 8px; font-size: 11px;" title="Confirmar realização">
                   Confirmar
                 </button>
@@ -62,7 +80,7 @@ class TasksPage {
                 <button class="btn btn-danger resolve-delete-btn" style="padding: 4px 8px; font-size: 11px; background-color: transparent; border-color: transparent; color: var(--color-expense);" title="Descartar previsão">
                   Excluir
                 </button>
-              ` : '<span style="color:var(--text-muted); font-size:11px;">Leitura</span>'}
+              ` : '<span title="Transferência vinculada a conta privada" style="color:var(--text-muted); font-size:11px;">🔒 Privada</span>') : '<span style="color:var(--text-muted); font-size:11px;">Leitura</span>'}
             </td>
           </tr>
         `;
@@ -95,11 +113,18 @@ class TasksPage {
       ? futureTxs.filter(t => t.date.startsWith(state.selectedFutureMonthFilter))
       : futureTxs;
 
-    // Sort future chronologically (oldest first)
+    // Sort future chronologically (oldest first) and deduplicate linked transfer legs
     filteredFutureTxs.sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at));
+    const seenFutureTransfers = new Set();
+    const displayFutureTxs = filteredFutureTxs.filter(t => {
+      if (!t.transfer_group_id) return true;
+      if (seenFutureTransfers.has(t.transfer_group_id)) return false;
+      seenFutureTransfers.add(t.transfer_group_id);
+      return true;
+    });
 
     let futureRows = '';
-    if (filteredFutureTxs.length === 0) {
+    if (displayFutureTxs.length === 0) {
       futureRows = `
         <tr>
           <td colspan="7" class="empty-state" style="padding: 30px 20px; text-align: center;">
@@ -112,13 +137,21 @@ class TasksPage {
         </tr>
       `;
     } else {
-      filteredFutureTxs.forEach(t => {
+      displayFutureTxs.forEach(t => {
+        const isTransfer = Boolean(t.transfer_group_id);
+        const pair = isTransfer ? app.getTransferPair(t.transfer_group_id) : null;
         const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
         const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
         const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
-        const amountClass = t.amount > 0 ? 'amount-in' : 'amount-out';
-        const sign = t.amount > 0 ? '+' : '-';
+        const amountClass = isTransfer ? '' : (t.amount > 0 ? 'amount-in' : 'amount-out');
+        const sign = isTransfer ? '⇄ ' : (t.amount > 0 ? '+' : '-');
         const formattedDate = t.date.split('-').reverse().join('/');
+        const routeHtml = (isTransfer && pair && pair.outgoing && pair.incoming)
+          ? `${escapeHtml((app.accounts.find(a => a.id === pair.outgoing.account_id) || { name: 'Origem' }).name)} → ${escapeHtml((app.accounts.find(a => a.id === pair.incoming.account_id) || { name: 'Destino' }).name)}`
+          : escapeHtml(acc.name);
+        const catBadgeHtml = isTransfer
+          ? `<span class="badge badge-transfer">⇄ Transferência</span>`
+          : `<span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span>`;
 
         const memberName = t.member || 'Casal';
         let memberBadge = '';
@@ -132,18 +165,19 @@ class TasksPage {
           memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(memberName)}</span>`;
         }
 
+        const canMutateRow = !isTransfer || (pair && pair.isComplete);
         futureRows += `
           <tr data-tx-id="${escapeHtml(t.id)}">
             <td style="font-weight: 500; color: var(--color-income);">${formattedDate}</td>
             <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
-            <td>${escapeHtml(acc.name)}</td>
+            <td>${catBadgeHtml}</td>
+            <td>${routeHtml}</td>
             <td>${memberBadge}</td>
-            <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
+            <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;${isTransfer ? ' color: var(--accent-secondary);' : ''}">
               ${sign}${formattedAmount}
             </td>
             <td class="row-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
-              ${app.canEdit() ? `
+              ${app.canEdit() ? (canMutateRow ? `
                 <button class="btn btn-primary resolve-confirm-btn" style="padding: 4px 8px; font-size: 11px;" title="Confirmar realização antecipada">
                   Confirmar
                 </button>
@@ -153,7 +187,7 @@ class TasksPage {
                 <button class="btn btn-danger resolve-delete-btn" style="padding: 4px 8px; font-size: 11px; background-color: transparent; border-color: transparent; color: var(--color-expense);" title="Descartar previsão">
                   Excluir
                 </button>
-              ` : '<span style="color:var(--text-muted); font-size:11px;">Leitura</span>'}
+              ` : '<span title="Transferência vinculada a conta privada" style="color:var(--text-muted); font-size:11px;">🔒 Privada</span>') : '<span style="color:var(--text-muted); font-size:11px;">Leitura</span>'}
             </td>
           </tr>
         `;

@@ -193,8 +193,12 @@ class FinancialEngine {
       dayTxs.forEach(t => {
         const c = this.toCents(t.amount);
         netChangeCents += c;
-        if (c > 0) incomeCents += c;
-        else if (c < 0) expenseCents += Math.abs(c);
+        // Internal transfers affect account balance (and net to 0 across all accounts)
+        // but must never inflate operational income/expense totals.
+        if (!t.transfer_group_id) {
+          if (c > 0) incomeCents += c;
+          else if (c < 0) expenseCents += Math.abs(c);
+        }
       });
 
       runningCents += netChangeCents;
@@ -244,7 +248,7 @@ class FinancialEngine {
 
     let daysToNextIncome = null;
     const futureIncomes = effectivePool
-      .filter(t => t.date > todayStr && t.amount > 0)
+      .filter(t => t.date > todayStr && t.amount > 0 && !t.transfer_group_id)
       .sort((a, b) => a.date.localeCompare(b.date));
 
     if (futureIncomes.length > 0) {
@@ -315,6 +319,7 @@ class FinancialEngine {
         let incomeCents = 0;
         let expenseCents = 0;
         qTxs.forEach(t => {
+          if (t.transfer_group_id) return;
           const c = this.toCents(t.amount);
           if (c > 0) incomeCents += c;
           else if (c < 0) expenseCents += Math.abs(c);
@@ -326,12 +331,12 @@ class FinancialEngine {
         const endBalance = dailyBalances[q.endDate] ? dailyBalances[q.endDate].balance : 0;
 
         const topIncomes = qTxs
-          .filter(t => t.amount > 0)
+          .filter(t => t.amount > 0 && !t.transfer_group_id)
           .sort((a, b) => b.amount - a.amount)
           .slice(0, 3);
 
         const topExpenses = qTxs
-          .filter(t => t.amount < 0)
+          .filter(t => t.amount < 0 && !t.transfer_group_id)
           .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
           .slice(0, 3);
 

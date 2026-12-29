@@ -35,6 +35,7 @@ class HelpPage {
               <li><strong>Positiva (verde):</strong> valor seguro disponível hoje sem ficar no vermelho no mês.</li>
               <li><strong>Negativa (vermelho):</strong> alerta antecipado da data e valor de um futuro estouro de caixa.</li>
               <li><strong>Realizado vs Previsto:</strong> lançamentos até hoje nascem como <em>Confirmados</em>; datas futuras nascem como <em>Planejados</em>.</li>
+              <li><strong>Transferências entre contas (⇄):</strong> no botão <em>Nova Movimentação</em>, use <strong>⇄ Transferência</strong> para mover saldo entre contas próprias sem distorcer receitas, despesas ou gráficos.</li>
             </ul>
           </div>
 
@@ -73,7 +74,8 @@ class HelpPage {
             <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
               <li>Gere uma chave pessoal (armazenada apenas como hash SHA-256), copie a URL MCP e o prompt pronto.</li>
               <li>Cole a chave somente no <em>Secure Credentials Store</em> do Muse — a conexão fica salva na nuvem da Meta para todos os seus dispositivos.</li>
-              <li>Todas as ações via Muse respeitam seu perfil (Admin/Editor/Leitor), privacidade de contas e travas de segurança, aparecendo com selo <strong>✨ via Muse</strong> na Auditoria.</li>
+              <li>Envie fotos de recibos/extratos ou áudios com vários gastos: o Muse valida tudo em lote com prévia e proteção contra duplicação antes de gravar.</li>
+              <li>Peça relatórios históricos comparativos (3/6/12 meses), transferências entre contas e exportação em CSV/JSON direto na conversa — sempre respeitando seu perfil e privacidade, com selo <strong>✨ via Muse</strong> na Auditoria.</li>
             </ul>
           </div>
 
@@ -94,7 +96,7 @@ class HelpPage {
             <h3 style="margin-bottom: 10px;">🛡️ Tarefas, Importação CSV & Auditoria</h3>
             <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
               <li><strong>Tarefas:</strong> confirme lançamentos vencidos ajustando o valor final, ou adie em 7 dias a partir de hoje.</li>
-              <li><strong>Importar CSV:</strong> suba planilhas do Excel com detecção automática de duplicatas, vinculação com previstos e <strong>Reversão (Rollback)</strong> em 1 clique.</li>
+              <li><strong>Importar CSV & Exportação/Backup:</strong> suba planilhas do Excel com detecção de duplicatas e <strong>Reversão (Rollback)</strong>, ou baixe seu <strong>Backup Completo (.json restaurável com 1 clique)</strong> e planilha <strong>.csv</strong> em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações</a>.</li>
               <li><strong>Auditoria & Lixeira:</strong> nenhuma edição ou exclusão apaga histórico — tudo gera versão <code>v1 → v2</code> auditável e restaurável na Lixeira de Transações.</li>
             </ul>
           </div>

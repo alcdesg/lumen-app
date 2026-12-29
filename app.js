@@ -752,15 +752,28 @@ class ApplicationController {
       }
 
       try {
-        this.app.addTransaction({
-          account_id,
-          category_id,
-          description,
-          amount,
-          date,
-          status,
-          member
-        });
+        if (this.currentQuickAddType === 'transfer') {
+          const destAccountId = document.getElementById('tx-dest-account').value;
+          this.app.addTransfer({
+            source_account_id: account_id,
+            destination_account_id: destAccountId,
+            amount: amountInput,
+            date,
+            description,
+            status,
+            member
+          });
+        } else {
+          this.app.addTransaction({
+            account_id,
+            category_id,
+            description,
+            amount,
+            date,
+            status,
+            member
+          });
+        }
 
         await this.app.save();
         quickAddModal.classList.remove('active');
@@ -777,26 +790,54 @@ class ApplicationController {
       }
     });
 
-    // Toggle income/expense inside modal
+    // Toggle income / expense / transfer inside modal
     const toggleExpense = document.getElementById('toggle-expense');
     const toggleIncome = document.getElementById('toggle-income');
-    
+    const toggleTransfer = document.getElementById('toggle-transfer');
+
     this.currentQuickAddType = 'expense';
 
     const setQuickAddType = (type) => {
       this.currentQuickAddType = type;
-      if (type === 'expense') {
-        toggleExpense.classList.add('active-expense');
-        toggleIncome.classList.remove('active-income');
+      toggleExpense.classList.toggle('active-expense', type === 'expense');
+      toggleIncome.classList.toggle('active-income', type === 'income');
+      if (toggleTransfer) toggleTransfer.classList.toggle('active-transfer', type === 'transfer');
+
+      const catRow = document.getElementById('tx-category-row');
+      const catSelect = document.getElementById('tx-category');
+      const destRow = document.getElementById('tx-dest-account-row');
+      const destSelect = document.getElementById('tx-dest-account');
+      const accLabel = document.getElementById('tx-account-label');
+      const descInput = document.getElementById('tx-description');
+
+      if (type === 'transfer') {
+        if (catRow) catRow.style.display = 'none';
+        if (catSelect) catSelect.required = false;
+        if (destRow) destRow.style.display = 'flex';
+        if (destSelect) destSelect.required = true;
+        if (accLabel) accLabel.textContent = 'Conta de Origem*';
+        if (descInput) {
+          descInput.required = false;
+          descInput.placeholder = 'Opcional (ex: Reserva Mensal)';
+        }
       } else {
-        toggleExpense.classList.remove('active-expense');
-        toggleIncome.classList.add('active-income');
+        if (catRow) catRow.style.display = 'flex';
+        if (catSelect) catSelect.required = true;
+        if (destRow) destRow.style.display = 'none';
+        if (destSelect) destSelect.required = false;
+        if (accLabel) accLabel.textContent = 'Conta*';
+        if (descInput) {
+          descInput.required = true;
+          descInput.placeholder = 'Ex: Supermercado Semanal';
+        }
+        this.populateQuickAddCategories(type);
       }
-      this.populateQuickAddCategories(type);
     };
 
+    this._setQuickAddType = setQuickAddType;
     toggleExpense.addEventListener('click', () => setQuickAddType('expense'));
     toggleIncome.addEventListener('click', () => setQuickAddType('income'));
+    if (toggleTransfer) toggleTransfer.addEventListener('click', () => setQuickAddType('transfer'));
 
     // Auto-update #tx-status when #tx-date changes (unless user explicitly overrode status)
     const txDateEl = document.getElementById('tx-date');
@@ -955,13 +996,16 @@ class ApplicationController {
     this.populateQuickAddMembers();
 
     // Reset toggle to Expense
-    const toggleExpense = document.getElementById('toggle-expense');
-    const toggleIncome = document.getElementById('toggle-income');
-    this.currentQuickAddType = 'expense';
-    toggleExpense.classList.add('active-expense');
-    toggleIncome.classList.remove('active-income');
-
-    this.populateQuickAddCategories('expense');
+    if (typeof this._setQuickAddType === 'function') {
+      this._setQuickAddType('expense');
+    } else {
+      const toggleExpense = document.getElementById('toggle-expense');
+      const toggleIncome = document.getElementById('toggle-income');
+      this.currentQuickAddType = 'expense';
+      toggleExpense.classList.add('active-expense');
+      toggleIncome.classList.remove('active-income');
+      this.populateQuickAddCategories('expense');
+    }
 
     // Open modal
     quickAddModal.classList.add('active');
@@ -984,6 +1028,7 @@ class ApplicationController {
 
   populateQuickAddAccounts() {
     const accSelect = document.getElementById('tx-account');
+    const destSelect = document.getElementById('tx-dest-account');
     if (!accSelect) return;
 
     const sortedAccs = [...this.app.accounts]
@@ -992,12 +1037,20 @@ class ApplicationController {
 
     if (sortedAccs.length === 0) {
       accSelect.innerHTML = `<option value="">-- Clique em "+" para criar uma conta --</option>`;
+      if (destSelect) destSelect.innerHTML = `<option value="">-- Cadastre ao menos 2 contas --</option>`;
       return;
     }
 
-    accSelect.innerHTML = sortedAccs
+    const optsHtml = sortedAccs
       .map(acc => `<option value="${escapeHtml(acc.id)}">${escapeHtml(acc.name)}</option>`)
       .join('');
+    accSelect.innerHTML = optsHtml;
+    if (destSelect) {
+      destSelect.innerHTML = optsHtml;
+      if (sortedAccs.length >= 2) {
+        destSelect.value = sortedAccs[1].id;
+      }
+    }
   }
 
   populateQuickAddCategories(type) {
@@ -1020,7 +1073,9 @@ class ApplicationController {
 
   updateTasksBadge() {
     const today = new Date().toLocaleDateString('en-CA');
-    const pendingCount = this.app.getPendingPlannedTransactions(today).length;
+    const pendingCount = typeof this.app.getPendingTasksDisplayCount === 'function'
+      ? this.app.getPendingTasksDisplayCount(today)
+      : this.app.getPendingPlannedTransactions(today).length;
     const badgeEl = document.getElementById("tasks-badge");
     if (badgeEl) {
       if (pendingCount > 0) {

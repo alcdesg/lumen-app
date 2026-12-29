@@ -196,6 +196,7 @@ class CalendarPage {
       let income = 0;
       let expense = 0;
       activeTxs.forEach(t => {
+        if (t.transfer_group_id) return;
         if (t.date.startsWith(monthKey)) {
           if (t.amount > 0) income += t.amount;
           else expense += Math.abs(t.amount);
@@ -288,6 +289,7 @@ class CalendarPage {
     }
 
     activeTxs.forEach(t => {
+      if (t.transfer_group_id) return;
       const y = parseInt(t.date.substring(0, 4));
       if (y >= startYear && y <= endYear) {
         if (t.amount > 0) yearData[y].income += t.amount;

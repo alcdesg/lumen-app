@@ -793,6 +793,219 @@ test("LumenApp - Paridade de RBAC, Edição de Conta/Categoria e Proteção de C
   expect(kpis.daysToNextIncome).toBe(10); // Ignores inactive account's 2026-07-15 income!
 });
 
+// 9. Bloco 1: Transferências Nativas entre Contas, Privacidade & Backup/Exportação
+test("Bloco 1 - Transferência altera saldos individuais sem distorcer receitas, despesas ou saldo consolidado", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const checking = app.addAccount({ name: "Conta Corrente", initial_balance: 3000 });
+  const savings = app.addAccount({ name: "Reserva", initial_balance: 1000 });
+  const catSalary = app.addCategory({ name: "Salário", type: "income" });
+  const catFood = app.addCategory({ name: "Mercado", type: "expense" });
+
+  app.addTransaction({ account_id: checking.id, category_id: catSalary.id, description: "Salário", amount: 5000, date: "2026-07-01", status: "confirmed" });
+  app.addTransaction({ account_id: checking.id, category_id: catFood.id, description: "Mercado", amount: -800, date: "2026-07-05", status: "confirmed" });
+
+  // Create linked transfer R$ 1500 from Conta Corrente -> Reserva
+  const trf = app.addTransfer({
+    source_account_id: checking.id,
+    destination_account_id: savings.id,
+    amount: 1500,
+    date: "2026-07-10",
+    status: "confirmed",
+    description: "Aporte Reserva"
+  });
+  await app.save();
+
+  expect(Boolean(trf.transfer_group_id)).toBe(true);
+  expect(trf.outgoing.amount).toBe(-1500);
+  expect(trf.incoming.amount).toBe(1500);
+  expect(trf.outgoing.transfer_group_id).toBe(trf.incoming.transfer_group_id);
+
+  // Daily balances across ALL accounts: consolidated stays 3000+1000+5000-800 = 8200, income/expense on 2026-07-10 stay 0!
+  const dailyAll = FinancialEngine.calculateDailyBalances(app.accounts, app.getActiveTransactions(), "2026-07-01", "2026-07-15");
+  expect(dailyAll["2026-07-10"].income).toBe(0);
+  expect(dailyAll["2026-07-10"].expense).toBe(0);
+  expect(dailyAll["2026-07-10"].balance).toBe(8200);
+
+  // Individual account balances reflect the transfer accurately
+  const dailyChecking = FinancialEngine.calculateDailyBalances([checking], app.getActiveTransactions(), "2026-07-01", "2026-07-15");
+  const dailySavings = FinancialEngine.calculateDailyBalances([savings], app.getActiveTransactions(), "2026-07-01", "2026-07-15");
+  expect(dailyChecking["2026-07-10"].balance).toBe(5700); // 3000 + 5000 - 800 - 1500
+  expect(dailySavings["2026-07-10"].balance).toBe(2500);  // 1000 + 1500
+
+  // Transfers never pollute recurring series or daysToNextIncome
+  expect(app.getRecurringSeries().some(s => s.description === "Aporte Reserva")).toBe(false);
+
+  const futureTrf = app.addTransfer({
+    source_account_id: checking.id,
+    destination_account_id: savings.id,
+    amount: 400,
+    date: "2026-07-14",
+    status: "planned"
+  });
+  const kpis = FinancialEngine.calculateKPIs(
+    FinancialEngine.calculateDailyBalances(app.accounts, app.getActiveTransactions(), "2026-07-10", "2026-08-10"),
+    app.getActiveTransactions(),
+    "2026-07-10",
+    app.accounts
+  );
+  expect(kpis.daysToNextIncome).toBe(null); // Future transfer is NOT counted as next income!
+  expect(Boolean(futureTrf.transfer_group_id)).toBe(true);
+});
+
+test("Bloco 1 - Transferência sincroniza edição, trava confirmados, exclusão e restauração nas duas contas", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const a1 = app.addAccount({ name: "Banco A", initial_balance: 2000 });
+  const a2 = app.addAccount({ name: "Banco B", initial_balance: 500 });
+
+  const trf = app.addTransfer({
+    source_account_id: a1.id,
+    destination_account_id: a2.id,
+    amount: 300,
+    date: "2026-07-12",
+    status: "confirmed"
+  });
+  await app.save();
+
+  // Editing confirmed transfer without allowConfirmed must throw
+  let threwLocked = false;
+  try {
+    app.updateTransaction(trf.outgoing.id, { amount: 450 });
+  } catch (e) {
+    threwLocked = e.message.includes("CONFIRMADA");
+  }
+  expect(threwLocked).toBe(true);
+
+  // Editing with allowConfirmed updates BOTH legs atomically
+  app.updateTransfer(trf.transfer_group_id, { amount: 450, description: "Reserva Ajustada" }, { allowConfirmed: true });
+  await app.save();
+  expect(app.getActiveTransaction(trf.outgoing.id).amount).toBe(-450);
+  expect(app.getActiveTransaction(trf.incoming.id).amount).toBe(450);
+  expect(app.getActiveTransaction(trf.incoming.id).description).toBe("Reserva Ajustada");
+
+  // Deleting one leg moves BOTH legs to trash
+  app.deleteTransaction(trf.outgoing.id, { allowConfirmed: true });
+  await app.save();
+  expect(app.getActiveTransactions().length).toBe(0);
+
+  // Restoring one leg restores BOTH legs cleanly
+  app.restoreTransaction(trf.outgoing.id);
+  await app.save();
+  expect(app.getActiveTransactions().length).toBe(2);
+  expect(app.getActiveTransaction(trf.outgoing.id).amount).toBe(-450);
+  expect(app.getActiveTransaction(trf.incoming.id).amount).toBe(450);
+
+  // Reconciling a planned transfer from TasksPage syncs BOTH legs to confirmed
+  const plannedTrf = app.addTransfer({
+    source_account_id: a1.id,
+    destination_account_id: a2.id,
+    amount: 200,
+    date: "2026-07-01",
+    status: "planned"
+  });
+  await app.save();
+  expect(app.getPendingTasksDisplayCount("2026-07-10")).toBe(1);
+  app.reconcileTransaction(plannedTrf.outgoing.id, { amount: 220, date: "2026-07-02", status: "confirmed" });
+  await app.save();
+  expect(app.getActiveTransaction(plannedTrf.outgoing.id).status).toBe("confirmed");
+  expect(app.getActiveTransaction(plannedTrf.incoming.id).status).toBe("confirmed");
+  expect(app.getActiveTransaction(plannedTrf.outgoing.id).amount).toBe(-220);
+  expect(app.getActiveTransaction(plannedTrf.incoming.id).amount).toBe(220);
+});
+
+test("Bloco 1 - Transferência respeita guarda fail-closed quando uma das contas é privada", async () => {
+  const storage = new MockStorage();
+  const appAdmin = new LumenApp(storage);
+  await appAdmin.init();
+  appAdmin.currentUserEmail = "alcides@lumen.com.br";
+  appAdmin.userRole = "admin";
+
+  const shared = appAdmin.addAccount({ name: "Compartilhada", initial_balance: 2000, allowed_emails: [] });
+  const priv = appAdmin.addAccount({ name: "Privada Alcides", initial_balance: 500, allowed_emails: ["alcides@lumen.com.br"] });
+  const trf = appAdmin.addTransfer({
+    source_account_id: shared.id,
+    destination_account_id: priv.id,
+    amount: 250,
+    date: "2026-07-15",
+    status: "planned"
+  });
+  await appAdmin.save();
+
+  // Paula (editor) only sees the shared account leg, so pair.isComplete must be false and edits/deletes must fail-closed
+  storage.currentUserEmail = "paula@lumen.com.br";
+  const appPaula = new LumenApp(storage);
+  await appPaula.init();
+  appPaula.currentUserEmail = "paula@lumen.com.br";
+  appPaula.userRole = "editor";
+  appPaula.filterVisibleData();
+
+  const pairForPaula = appPaula.getTransferPair(trf.transfer_group_id);
+  expect(pairForPaula.hasHiddenLeg).toBe(true);
+  expect(pairForPaula.isComplete).toBe(false);
+
+  let threwEdit = false;
+  try {
+    appPaula.updateTransaction(trf.outgoing.id, { amount: 999 });
+  } catch (e) {
+    threwEdit = e.message.includes("privada");
+  }
+  expect(threwEdit).toBe(true);
+
+  let threwDel = false;
+  try {
+    appPaula.deleteTransaction(trf.outgoing.id);
+  } catch (e) {
+    threwDel = e.message.includes("privada");
+  }
+  expect(threwDel).toBe(true);
+});
+
+test("Bloco 1 - Backup Completo JSON (format_version 2), CSV Excel e Restauração integral", async () => {
+  const storage1 = new MockStorage();
+  const app1 = new LumenApp(storage1);
+  await app1.init();
+
+  const a1 = app1.addAccount({ name: "Nubank", initial_balance: 1500 });
+  const a2 = app1.addAccount({ name: "Poupança", initial_balance: 500 });
+  const cExp = app1.addCategory({ name: "Alimentação", type: "expense" });
+  app1.addTransaction({ account_id: a1.id, category_id: cExp.id, description: "=SUM(A1) Café", amount: -25.5, date: "2026-07-10", status: "confirmed", member: "Paula" });
+  app1.addTransfer({ source_account_id: a1.id, destination_account_id: a2.id, amount: 400, date: "2026-07-11", status: "confirmed" });
+  const sc = await app1.addScenario({ name: "Viagem" });
+  await app1.addScenarioItem({ scenario_id: sc.id, type: "expense", amount: 3000, description: "Passagem", date: "2026-12-01" });
+  await app1.save();
+
+  // Export unified JSON backup & PT-BR CSV
+  const backup = app1.buildBackupExport();
+  expect(backup.format).toBe("lumen-backup");
+  expect(backup.format_version).toBe(2);
+  expect(backup.counts.accounts).toBe(2);
+  expect(backup.counts.scenarios).toBe(1);
+  expect(backup.counts.scenario_items).toBe(1);
+
+  const csv = app1.buildTransactionsCsvExport();
+  expect(csv.startsWith("\uFEFFData;Descricao;Valor;Categoria;Conta;Responsável;Status;Tipo")).toBe(true);
+  expect(csv.includes("'=SUM(A1) Café")).toBe(true); // Formula injection neutralized!
+  expect(csv.includes("Confirmado;Transferência")).toBe(true);
+
+  // Restore into a completely fresh empty environment and verify identical balances & transfers
+  const storage2 = new MockStorage();
+  const app2 = new LumenApp(storage2);
+  await app2.init();
+  await app2.restoreBackupPayload(backup);
+
+  expect(app2.accounts.length).toBe(2);
+  expect(app2.scenarios.length).toBe(1);
+  expect(app2.scenarioItems.length).toBe(1);
+  expect(app2.getActiveTransactions().filter(t => Boolean(t.transfer_group_id)).length).toBe(2);
+
+  const daily1 = FinancialEngine.calculateDailyBalances(app1.accounts, app1.getActiveTransactions(), "2026-07-01", "2026-07-20");
+  const daily2 = FinancialEngine.calculateDailyBalances(app2.accounts, app2.getActiveTransactions(), "2026-07-01", "2026-07-20");
+  expect(daily2["2026-07-20"].balance).toBe(daily1["2026-07-20"].balance);
+});
+
 
 // --- Execution Logic (properly awaits async tests & fails on 0 assertions) ---
 async function runTests() {

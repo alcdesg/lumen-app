@@ -32,9 +32,10 @@ class TransactionsPage {
       if (filters.search && !t.description.toLowerCase().includes(filters.search.toLowerCase())) {
         return false;
       }
-      // Type match (positive for income, negative for expense)
-      if (filters.type === 'income' && t.amount <= 0) return false;
-      if (filters.type === 'expense' && t.amount >= 0) return false;
+      // Type match (income/expense exclude internal transfers; 'transfer' shows only transfers)
+      if (filters.type === 'income' && (t.transfer_group_id || t.amount <= 0)) return false;
+      if (filters.type === 'expense' && (t.transfer_group_id || t.amount >= 0)) return false;
+      if (filters.type === 'transfer' && !t.transfer_group_id) return false;
       
       // Account match
       if (filters.account !== 'all' && t.account_id !== filters.account) return false;
@@ -122,7 +123,19 @@ class TransactionsPage {
       });
     }
 
-    // 5. Render Table rows
+    // 5. Render Table rows (Smart Transfer View: 1 consolidated row in "Todas as Contas", leg view when filtering by specific account)
+    const transferLegsByGroup = new Map();
+    filteredTxs.forEach(t => {
+      if (!t.transfer_group_id) return;
+      if (!transferLegsByGroup.has(t.transfer_group_id)) {
+        transferLegsByGroup.set(t.transfer_group_id, { outgoing: null, incoming: null });
+      }
+      const pairObj = transferLegsByGroup.get(t.transfer_group_id);
+      if (Number(t.amount) < 0) pairObj.outgoing = t;
+      else pairObj.incoming = t;
+    });
+    const seenTransferGroups = new Set();
+
     let tableRows = '';
     if (filteredTxs.length === 0) {
       tableRows = `
@@ -136,13 +149,54 @@ class TransactionsPage {
       `;
     } else {
       filteredTxs.forEach(t => {
-        const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
-        const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
-        const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(t.amount));
-        const amountClass = t.amount > 0 ? 'amount-in' : 'amount-out';
-        const sign = t.amount > 0 ? '+' : '-';
-        const formattedDate = t.date.split('-').reverse().join('/');
-        const memberName = t.member || 'Casal';
+        const isTransfer = Boolean(t.transfer_group_id);
+        const groupPair = isTransfer ? transferLegsByGroup.get(t.transfer_group_id) : null;
+        const canConsolidateTransfer = isTransfer && filters.account === 'all' && groupPair && groupPair.outgoing && groupPair.incoming;
+
+        if (canConsolidateTransfer) {
+          if (seenTransferGroups.has(t.transfer_group_id)) return;
+          seenTransferGroups.add(t.transfer_group_id);
+        }
+
+        const primaryTx = canConsolidateTransfer ? groupPair.outgoing : t;
+        const cat = app.categories.find(c => c.id === primaryTx.category_id) || { name: 'Sem Categoria' };
+        const acc = app.accounts.find(a => a.id === primaryTx.account_id) || { name: 'Sem Conta' };
+        const formattedAmount = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(primaryTx.amount));
+        const formattedDate = primaryTx.date.split('-').reverse().join('/');
+        const memberName = primaryTx.member || 'Casal';
+
+        let categoryCellHtml = `<span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span>`;
+        let accountCellHtml = escapeHtml(acc.name);
+        let amountCellHtml = '';
+
+        if (isTransfer) {
+          categoryCellHtml = `<span class="badge badge-transfer">⇄ Transferência</span>`;
+          if (canConsolidateTransfer) {
+            const srcAcc = app.accounts.find(a => a.id === groupPair.outgoing.account_id) || { name: 'Origem' };
+            const dstAcc = app.accounts.find(a => a.id === groupPair.incoming.account_id) || { name: 'Destino' };
+            accountCellHtml = `<span style="font-weight: 600;">${escapeHtml(srcAcc.name)}</span> <span style="color: var(--accent-secondary);">→</span> <span style="font-weight: 600;">${escapeHtml(dstAcc.name)}</span>`;
+            amountCellHtml = `<td style="font-weight: 700; font-family: 'Inter', sans-serif; color: var(--accent-secondary);">⇄ ${formattedAmount}</td>`;
+          } else {
+            // Single-account filter or one leg belongs to a private account
+            const fullPair = !filters.showTrash ? app.getTransferPair(primaryTx.transfer_group_id) : null;
+            const counterpartLeg = fullPair
+              ? (Number(primaryTx.amount) < 0 ? fullPair.incoming : fullPair.outgoing)
+              : null;
+            const counterpartAcc = counterpartLeg ? app.accounts.find(a => a.id === counterpartLeg.account_id) : null;
+            const dirLabel = Number(primaryTx.amount) < 0 ? 'para' : 'de';
+            const subRoute = counterpartAcc
+              ? `${dirLabel} ${counterpartAcc.name}`
+              : (fullPair && fullPair.hasHiddenLeg ? `${dirLabel} conta privada` : '');
+            accountCellHtml = `${escapeHtml(acc.name)}${subRoute ? `<div style="font-size: 10px; color: var(--text-muted);">${escapeHtml(subRoute)}</div>` : ''}`;
+            const amountClass = primaryTx.amount > 0 ? 'amount-in' : 'amount-out';
+            const sign = primaryTx.amount > 0 ? '+' : '-';
+            amountCellHtml = `<td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">${sign}${formattedAmount}</td>`;
+          }
+        } else {
+          const amountClass = primaryTx.amount > 0 ? 'amount-in' : 'amount-out';
+          const sign = primaryTx.amount > 0 ? '+' : '-';
+          amountCellHtml = `<td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">${sign}${formattedAmount}</td>`;
+        }
 
         // Member styling badge (supports any dynamic member name)
         let memberBadge = '';
@@ -160,42 +214,44 @@ class TransactionsPage {
         if (app.canEdit()) {
           if (filters.showTrash) {
             actionButtons = `
-              <button class="btn-action-icon restore-tx-btn" title="Restaurar para a lista ativa" style="color: var(--color-income); cursor: pointer;">
+              <button class="btn-action-icon restore-tx-btn" title="${isTransfer ? 'Restaurar transferência (ambas as contas)' : 'Restaurar para a lista ativa'}" style="color: var(--color-income); cursor: pointer;">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/></svg>
               </button>
             `;
           } else {
-            const seriesKey = app.getRecurringSeriesKey(t);
-            const seriesInfo = seriesCountByKey.get(seriesKey);
+            const seriesKey = !isTransfer ? app.getRecurringSeriesKey(primaryTx) : null;
+            const seriesInfo = seriesKey ? seriesCountByKey.get(seriesKey) : null;
             const isReconcileAdj = normalizeName(cat.name) === 'ajuste de conciliacao';
-            const showSeriesBtn = !isReconcileAdj && seriesInfo && (seriesInfo.count >= 2 || seriesInfo.isCard);
+            const showSeriesBtn = !isTransfer && !isReconcileAdj && seriesInfo && (seriesInfo.count >= 2 || seriesInfo.isCard);
+            const transferPairFull = isTransfer ? app.getTransferPair(primaryTx.transfer_group_id) : null;
+            const canMutateTransfer = !isTransfer || (transferPairFull && transferPairFull.isComplete);
             actionButtons = `
               ${showSeriesBtn ? `
                 <button class="btn-action-icon open-series-tx-btn" data-series-key="${escapeHtml(seriesKey)}" title="Abrir série mensal (Faturas & Recorrentes)" style="color: var(--accent-secondary);">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
                 </button>
               ` : ''}
-              <button class="btn-action-icon edit-tx-btn" title="Editar movimentação">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
-              </button>
-              <button class="btn-action-icon btn-delete delete-tx-btn" title="Excluir movimentação">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-              </button>
+              ${canMutateTransfer ? `
+                <button class="btn-action-icon edit-tx-btn" title="${isTransfer ? 'Editar transferência' : 'Editar movimentação'}">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+                </button>
+                <button class="btn-action-icon btn-delete delete-tx-btn" title="${isTransfer ? 'Excluir transferência (ambas as contas)' : 'Excluir movimentação'}">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+                </button>
+              ` : '<span title="Transferência vinculada a conta privada" style="font-size: 11px; color: var(--text-muted);">🔒</span>'}
             `;
           }
         }
 
         tableRows += `
-          <tr data-tx-id="${escapeHtml(t.id)}" style="${filters.showTrash ? 'opacity: 0.85; background: rgba(var(--color-expense-rgb), 0.02);' : ''}">
+          <tr data-tx-id="${escapeHtml(primaryTx.id)}" ${isTransfer ? `data-transfer-group="${escapeHtml(primaryTx.transfer_group_id)}"` : ''} style="${filters.showTrash ? 'opacity: 0.85; background: rgba(var(--color-expense-rgb), 0.02);' : ''}">
             <td style="font-weight: 500;">${formattedDate}</td>
-            <td style="font-weight: 600;">${escapeHtml(t.description)}</td>
-            <td><span class="account-tag" style="background-color:var(--bg-base); border: 1px solid var(--border-color);">${escapeHtml(cat.name)}</span></td>
-            <td>${escapeHtml(acc.name)}</td>
+            <td style="font-weight: 600;">${escapeHtml(primaryTx.description)}</td>
+            <td>${categoryCellHtml}</td>
+            <td>${accountCellHtml}</td>
             <td>${memberBadge}</td>
-            <td><span class="badge badge-${t.status}">${t.status === 'confirmed' ? 'Realizado' : 'Previsto'}</span></td>
-            <td class="${amountClass}" style="font-weight: 700; font-family: 'Inter', sans-serif;">
-              ${sign}${formattedAmount}
-            </td>
+            <td><span class="badge badge-${primaryTx.status}">${primaryTx.status === 'confirmed' ? 'Realizado' : 'Previsto'}</span></td>
+            ${amountCellHtml}
             <td class="row-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
               ${actionButtons}
             </td>
@@ -247,9 +303,10 @@ class TransactionsPage {
             
             <div class="filters-row" style="flex-wrap: wrap; gap: 8px;">
               <select id="tx-filter-type" class="filter-select">
-                <option value="all" ${filters.type === 'all' ? 'selected' : ''}>Todas Entradas</option>
+                <option value="all" ${filters.type === 'all' ? 'selected' : ''}>Todos os Tipos</option>
                 <option value="income" ${filters.type === 'income' ? 'selected' : ''}>Receitas</option>
                 <option value="expense" ${filters.type === 'expense' ? 'selected' : ''}>Despesas</option>
+                <option value="transfer" ${filters.type === 'transfer' ? 'selected' : ''}>Transferências</option>
               </select>
               
               <select id="tx-filter-account" class="filter-select">
@@ -314,15 +371,16 @@ class TransactionsPage {
       <div class="modal-overlay" id="edit-tx-modal">
         <div class="modal-card">
           <div class="modal-header">
-            <h3>Editar Movimentação</h3>
+            <h3 id="edit-tx-modal-title">Editar Movimentação</h3>
             <button class="close-modal-btn" id="close-edit-modal-btn">
               <svg viewBox="0 0 24 24" width="24" height="24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z" fill="currentColor"/></svg>
             </button>
           </div>
           <form id="edit-tx-form" class="modal-form">
             <input type="hidden" id="edit-tx-id">
+            <input type="hidden" id="edit-tx-transfer-group">
             
-            <div class="form-row flex-toggle">
+            <div class="form-row flex-toggle" id="edit-tx-toggle-row">
               <button type="button" class="toggle-btn" id="edit-toggle-expense" data-type="expense">Despesa</button>
               <button type="button" class="toggle-btn" id="edit-toggle-income" data-type="income">Receita</button>
             </div>
@@ -353,15 +411,19 @@ class TransactionsPage {
 
             <div class="form-grid">
               <div class="form-row">
-                <label for="edit-tx-account">Conta*</label>
+                <label for="edit-tx-account" id="edit-tx-account-label">Conta*</label>
                 <select id="edit-tx-account" required></select>
               </div>
-              <div class="form-row">
+              <div class="form-row" id="edit-tx-category-row">
                 <label for="edit-tx-category">Categoria*</label>
                 <div style="display: flex; gap: 8px;">
                   <select id="edit-tx-category" required style="flex: 1;"></select>
                   <button type="button" id="edit-add-new-cat-btn" class="btn btn-secondary" style="padding: 0 10px; font-weight: bold; font-size: 16px; min-width: 38px; height: 38px; display: flex; align-items: center; justify-content: center;" title="Criar Nova Categoria na hora">+</button>
                 </div>
+              </div>
+              <div class="form-row" id="edit-tx-dest-account-row" style="display: none;">
+                <label for="edit-tx-dest-account">Conta de Destino*</label>
+                <select id="edit-tx-dest-account"></select>
               </div>
             </div>
 
@@ -532,9 +594,10 @@ class TransactionsPage {
         if (!tx) return;
 
         const isConfirmed = tx.status === 'confirmed';
+        const transferNote = tx.transfer_group_id ? '\n(Ambas as contas da transferência — origem e destino — serão movidas para a lixeira juntas.)' : '';
         const promptMsg = isConfirmed
-          ? `⚠️ ATENÇÃO: "${tx.description}" (${tx.date.split('-').reverse().join('/')}) já está CONFIRMADO (realizado).\n\nDeseja realmente enviar este lançamento realizado para a lixeira?`
-          : `Deseja realmente excluir "${tx.description}"?\nIsso moverá a movimentação para a lixeira.`;
+          ? `⚠️ ATENÇÃO: "${tx.description}" (${tx.date.split('-').reverse().join('/')}) já está CONFIRMADO (realizado).\n\nDeseja realmente enviar este lançamento realizado para a lixeira?${transferNote}`
+          : `Deseja realmente excluir "${tx.description}"?\nIsso moverá a movimentação para a lixeira.${transferNote}`;
 
         if (confirm(promptMsg)) {
           btn.disabled = true;
@@ -564,7 +627,10 @@ class TransactionsPage {
         const tx = app.transactions.find(t => t.id === txId && t.is_deleted && !t.replaced_by_version);
 
         if (tx) {
-          if (confirm(`Deseja restaurar a movimentação "${tx.description}" de R$ ${Math.abs(tx.amount).toFixed(2)} de volta para a lista ativa?`)) {
+          const restoreMsg = tx.transfer_group_id
+            ? `Deseja restaurar a transferência "${tx.description}" de R$ ${Math.abs(tx.amount).toFixed(2)} (origem e destino) de volta para a lista ativa?`
+            : `Deseja restaurar a movimentação "${tx.description}" de R$ ${Math.abs(tx.amount).toFixed(2)} de volta para a lista ativa?`;
+          if (confirm(restoreMsg)) {
             btn.disabled = true;
             try {
               app.restoreTransaction(txId);
@@ -583,10 +649,10 @@ class TransactionsPage {
       });
     });
 
-    // CSV Exporter logic (with spreadsheet formula injection neutralization)
+    // CSV Exporter logic (with spreadsheet formula injection neutralization including leading whitespace)
     const sanitizeCsvCell = (val) => {
       let s = String(val === null || val === undefined ? '' : val);
-      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      if (/^[\s]*[=+\-@]|^[\t\r\n]/.test(s)) s = `'${s}`;
       return `"${s.replace(/"/g, '""')}"`;
     };
 
@@ -599,23 +665,27 @@ class TransactionsPage {
           return;
         }
 
-        const headers = ["Data", "Descrição", "Valor", "Categoria", "Conta", "Responsável", "Status"];
+        const headers = ["Data", "Descricao", "Valor", "Categoria", "Conta", "Responsável", "Status", "Tipo"];
         const rows = txsToExport.map(t => {
           const cat = app.categories.find(c => c.id === t.category_id) || { name: 'Sem Categoria' };
           const acc = app.accounts.find(a => a.id === t.account_id) || { name: 'Sem Conta' };
+          const dateBr = t.date ? t.date.split('-').reverse().join('/') : '';
+          const amountBr = Number(t.amount).toFixed(2).replace('.', ',');
+          const typeLabel = t.transfer_group_id ? 'Transferência' : (Number(t.amount) >= 0 ? 'Receita' : 'Despesa');
           return [
-            t.date,
+            sanitizeCsvCell(dateBr),
             sanitizeCsvCell(t.description),
-            t.amount,
+            amountBr,
             sanitizeCsvCell(cat.name),
             sanitizeCsvCell(acc.name),
             sanitizeCsvCell(t.member || 'Casal'),
-            t.status === 'confirmed' ? 'Realizado' : 'Previsto'
+            sanitizeCsvCell(t.status === 'confirmed' ? 'Confirmado' : 'Planejado'),
+            sanitizeCsvCell(typeLabel)
           ];
         });
 
-        // Add Byte Order Mark (BOM) for correct UTF-8 loading in Excel
-        const csvContent = "\uFEFF" + [headers.join(",")].concat(rows.map(r => r.join(","))).join("\n");
+        // Add Byte Order Mark (BOM) + PT-BR Excel ';' separator
+        const csvContent = "\uFEFF" + [headers.join(";")].concat(rows.map(r => r.join(";"))).join("\r\n");
         const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -624,6 +694,7 @@ class TransactionsPage {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
     }
 
@@ -702,38 +773,76 @@ class TransactionsPage {
         const row = e.target.closest("tr");
         const txId = row.getAttribute("data-tx-id");
         const tx = app.getActiveTransaction(txId);
+        if (!tx) return;
 
-        // Populate accounts selector
+        const isTransfer = Boolean(tx.transfer_group_id);
+        const pair = isTransfer ? app.getTransferPair(tx.transfer_group_id) : null;
+        if (isTransfer && (!pair || !pair.isComplete)) {
+          alert("Não é possível editar esta transferência porque uma das contas envolvidas é privada ou inacessível.");
+          return;
+        }
+
+        const activeAccounts = app.accounts.filter(a => a.is_active);
         const accSelect = document.getElementById("edit-tx-account");
-        let accOptions = '';
-        app.accounts.filter(a => a.is_active).forEach(a => {
-          accOptions += `<option value="${escapeHtml(a.id)}" ${a.id === tx.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`;
-        });
-        accSelect.innerHTML = accOptions;
+        const destAccSelect = document.getElementById("edit-tx-dest-account");
+        const toggleRow = document.getElementById("edit-tx-toggle-row");
+        const catRow = document.getElementById("edit-tx-category-row");
+        const destRow = document.getElementById("edit-tx-dest-account-row");
+        const accLabel = document.getElementById("edit-tx-account-label");
+        const modalTitle = document.getElementById("edit-tx-modal-title");
+        const catSelect = document.getElementById("edit-tx-category");
 
-        // Set type (income or expense) and populate category select
-        const isInc = tx.amount > 0;
-        setEditType(isInc ? 'income' : 'expense');
+        document.getElementById("edit-tx-id").value = tx.id;
+        document.getElementById("edit-tx-transfer-group").value = isTransfer ? tx.transfer_group_id : "";
+
+        if (isTransfer) {
+          if (modalTitle) modalTitle.textContent = "Editar Transferência";
+          if (toggleRow) toggleRow.style.display = "none";
+          if (catRow) catRow.style.display = "none";
+          if (catSelect) catSelect.required = false;
+          if (destRow) destRow.style.display = "flex";
+          if (destAccSelect) destAccSelect.required = true;
+          if (accLabel) accLabel.textContent = "Conta de Origem*";
+
+          accSelect.innerHTML = activeAccounts
+            .map(a => `<option value="${escapeHtml(a.id)}" ${a.id === pair.outgoing.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`)
+            .join('');
+          destAccSelect.innerHTML = activeAccounts
+            .map(a => `<option value="${escapeHtml(a.id)}" ${a.id === pair.incoming.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`)
+            .join('');
+        } else {
+          if (modalTitle) modalTitle.textContent = "Editar Movimentação";
+          if (toggleRow) toggleRow.style.display = "flex";
+          if (catRow) catRow.style.display = "flex";
+          if (catSelect) catSelect.required = true;
+          if (destRow) destRow.style.display = "none";
+          if (destAccSelect) destAccSelect.required = false;
+          if (accLabel) accLabel.textContent = "Conta*";
+
+          accSelect.innerHTML = activeAccounts
+            .map(a => `<option value="${escapeHtml(a.id)}" ${a.id === tx.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`)
+            .join('');
+
+          const isInc = tx.amount > 0;
+          setEditType(isInc ? 'income' : 'expense');
+
+          if (tx.category_id && !Array.from(catSelect.options).some(o => o.value === tx.category_id)) {
+            const legacyCat = app.categories.find(c => c.id === tx.category_id);
+            if (legacyCat) {
+              catSelect.insertAdjacentHTML(
+                'beforeend',
+                `<option value="${escapeHtml(legacyCat.id)}">${escapeHtml(legacyCat.name)} (atual)</option>`
+              );
+            }
+          }
+          catSelect.value = tx.category_id;
+        }
 
         // Set transaction details
-        document.getElementById("edit-tx-id").value = tx.id;
         document.getElementById("edit-tx-amount").value = Math.abs(tx.amount);
         document.getElementById("edit-tx-description").value = tx.description;
         document.getElementById("edit-tx-date").value = tx.date;
         document.getElementById("edit-tx-status").value = tx.status;
-
-        // Select category (preserve legacy/mismatched category option if absent from filtered list)
-        const catSelect = document.getElementById("edit-tx-category");
-        if (tx.category_id && !Array.from(catSelect.options).some(o => o.value === tx.category_id)) {
-          const legacyCat = app.categories.find(c => c.id === tx.category_id);
-          if (legacyCat) {
-            catSelect.insertAdjacentHTML(
-              'beforeend',
-              `<option value="${escapeHtml(legacyCat.id)}">${escapeHtml(legacyCat.name)} (atual)</option>`
-            );
-          }
-        }
-        catSelect.value = tx.category_id;
 
         // Select member (add dynamic option if absent)
         const memberSelect = document.getElementById("edit-tx-member");
@@ -777,6 +886,7 @@ class TransactionsPage {
         if (submittingEdit) return;
 
         const txId = document.getElementById("edit-tx-id").value;
+        const transferGroupId = document.getElementById("edit-tx-transfer-group").value;
         const rawAmount = Number(document.getElementById("edit-tx-amount").value);
         if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
           alert("Informe um valor numérico positivo maior que zero.");
@@ -804,15 +914,28 @@ class TransactionsPage {
         if (submitBtn) submitBtn.disabled = true;
 
         try {
-          app.updateTransaction(txId, {
-            amount,
-            description,
-            date,
-            status,
-            account_id,
-            category_id,
-            member
-          }, { allowConfirmed });
+          if (transferGroupId) {
+            const destAccountId = document.getElementById("edit-tx-dest-account").value;
+            app.updateTransfer(transferGroupId, {
+              source_account_id: account_id,
+              destination_account_id: destAccountId,
+              amount: amountInput,
+              description,
+              date,
+              status,
+              member
+            }, { allowConfirmed });
+          } else {
+            app.updateTransaction(txId, {
+              amount,
+              description,
+              date,
+              status,
+              account_id,
+              category_id,
+              member
+            }, { allowConfirmed });
+          }
           await app.save();
           closeEdit();
 
