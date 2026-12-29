@@ -809,3 +809,114 @@ create index if not exists idx_scenario_items_scenario_id on public.scenario_ite
 create index if not exists idx_scenario_items_status on public.scenario_items (status);
 create index if not exists idx_transactions_account_active on public.transactions (account_id, is_active, is_deleted);
 create index if not exists idx_transactions_import_batch_id on public.transactions (import_batch_id) where import_batch_id is not null;
+
+-- ====================================================================
+-- 6. SELF-SERVICE PERSONAL MCP TOKENS (META MUSE IA / MCP CLIENTS)
+-- ====================================================================
+
+create table if not exists public.mcp_tokens (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+    user_email text not null,
+    label text not null check (char_length(trim(label)) between 1 and 80),
+    token_prefix text not null check (char_length(token_prefix) between 4 and 24),
+    token_hash text not null unique check (token_hash ~ '^[0-9a-f]{64}$'),
+    created_at timestamptz not null default now(),
+    last_used_at timestamptz,
+    revoked_at timestamptz
+);
+
+create index if not exists idx_mcp_tokens_user_id on public.mcp_tokens (user_id);
+create index if not exists idx_mcp_tokens_user_active
+  on public.mcp_tokens (user_id, created_at desc)
+  where revoked_at is null;
+
+create or replace function private.enforce_mcp_token_quota()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_active_count integer;
+begin
+  new.label := trim(new.label);
+  new.user_email := lower(trim(new.user_email));
+
+  perform pg_advisory_xact_lock(hashtextextended(new.user_id::text, 0));
+
+  select count(*) into v_active_count
+  from public.mcp_tokens
+  where user_id = new.user_id
+    and revoked_at is null;
+
+  if v_active_count >= 20 then
+    raise exception 'Limite atingido: máximo de 20 chaves MCP ativas por usuário. Revogue uma chave antiga antes de criar outra.'
+      using errcode = 'check_violation';
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function private.enforce_mcp_token_quota() from public;
+revoke all on function private.enforce_mcp_token_quota() from anon;
+grant execute on function private.enforce_mcp_token_quota() to authenticated;
+
+drop trigger if exists trg_mcp_tokens_quota on public.mcp_tokens;
+create trigger trg_mcp_tokens_quota
+  before insert on public.mcp_tokens
+  for each row
+  execute function private.enforce_mcp_token_quota();
+
+alter table public.mcp_tokens enable row level security;
+
+revoke all on table public.mcp_tokens from public;
+revoke all on table public.mcp_tokens from anon;
+revoke all on table public.mcp_tokens from authenticated;
+
+grant select (id, user_id, user_email, label, token_prefix, created_at, last_used_at, revoked_at)
+  on table public.mcp_tokens to authenticated;
+grant insert (user_id, user_email, label, token_prefix, token_hash)
+  on table public.mcp_tokens to authenticated;
+grant update (revoked_at)
+  on table public.mcp_tokens to authenticated;
+grant all on table public.mcp_tokens to service_role;
+
+drop policy if exists "mcp_tokens_select_own_or_admin" on public.mcp_tokens;
+drop policy if exists "mcp_tokens_insert_own" on public.mcp_tokens;
+drop policy if exists "mcp_tokens_revoke_own_or_admin" on public.mcp_tokens;
+
+create policy "mcp_tokens_select_own_or_admin" on public.mcp_tokens
+  for select to authenticated
+  using (
+    (select auth.uid()) = user_id
+    or (select private.current_user_role()) = 'admin'
+  );
+
+create policy "mcp_tokens_insert_own" on public.mcp_tokens
+  for insert to authenticated
+  with check (
+    (select auth.uid()) is not null
+    and (select auth.uid()) = user_id
+    and revoked_at is null
+    and nullif(trim(coalesce((select auth.jwt()) ->> 'email', '')), '') is not null
+    and lower(trim(user_email)) = lower(trim(coalesce((select auth.jwt()) ->> 'email', '')))
+  );
+
+create policy "mcp_tokens_revoke_own_or_admin" on public.mcp_tokens
+  for update to authenticated
+  using (
+    revoked_at is null
+    and (
+      (select auth.uid()) = user_id
+      or (select private.current_user_role()) = 'admin'
+    )
+  )
+  with check (
+    revoked_at is not null
+    and (
+      (select auth.uid()) = user_id
+      or (select private.current_user_role()) = 'admin'
+    )
+  );

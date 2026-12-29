@@ -1,8 +1,17 @@
 /**
  * auth.ts
  *
- * Constant-time Bearer token authentication, dynamic user_id & fail-closed RBAC resolution,
- * banned/deleted user verification, and account visibility (allowed_emails) enforcement.
+ * Multi-user Bearer token authentication for lumen-mcp:
+ * 1. Primary: Self-service personal keys stored as SHA-256 hashes in public.mcp_tokens
+ *    (works for ANY Supabase Auth user: admin, editor, or viewer — zero manual secrets required)
+ * 2. Optional legacy fallback: env secrets LUMEN_MCP_TOKEN_ALCIDES / LUMEN_MCP_TOKEN_PAULA
+ * 3. Extensible for future OAuth 2.1 JWT verification (Abordagem C)
+ *
+ * Security invariants:
+ * - Constant-time SHA-256 comparison
+ * - Live auth.users verification (rejects deleted or banned users immediately)
+ * - Fail-closed RBAC resolution with exact parity to private.current_user_role()
+ * - Explicit account visibility (allowed_emails) enforcement
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -33,7 +42,8 @@ export class DomainError extends Error {
 }
 
 const MIN_TOKEN_LENGTH = 24;
-const USER_CACHE_TTL_MS = 60 * 1000; // 60s short TTL + getUserById ban check
+const USER_CACHE_TTL_MS = 60 * 1000;
+const LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 interface CachedUser {
   id: string;
@@ -43,18 +53,38 @@ interface CachedUser {
 
 const userCache = new Map<string, CachedUser>();
 
+async function sha256Bytes(input: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return new Uint8Array(digest);
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = await sha256Bytes(input);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function timingSafeStringEqualFixed(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /**
  * Constant-time string comparison using SHA-256 digests so comparison timing
  * leaks neither prefix matches nor token length.
  */
 async function timingSafeTokenEqual(provided: string, expected: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(provided)),
-    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
+  const [bytesA, bytesB] = await Promise.all([
+    sha256Bytes(provided),
+    sha256Bytes(expected),
   ]);
-  const bytesA = new Uint8Array(hashA);
-  const bytesB = new Uint8Array(hashB);
   let diff = 0;
   for (let i = 0; i < bytesA.length; i++) {
     diff |= bytesA[i] ^ bytesB[i];
@@ -78,8 +108,122 @@ function isUserBanned(user: { banned_until?: string | null }): boolean {
 }
 
 /**
- * Resolves an active (non-banned, non-deleted) auth.users UUID by email.
- * Verifies ban/existence via getUserById on cache hit so revocations take effect immediately.
+ * Resolves effective role with exact fail-closed parity to private.current_user_role() in Postgres.
+ */
+async function resolveUserRole(
+  supabase: SupabaseClient,
+  email: string,
+): Promise<UserRole> {
+  const normalized = email.trim().toLowerCase();
+  if (
+    normalized === "alcides@lumen.com.br" ||
+    normalized === "neto_gurgel@hotmail.com"
+  ) {
+    return "admin";
+  }
+
+  const { data, error } = await supabase
+    .from("settings")
+    .select("value")
+    .eq("key", "user_roles")
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Falha ao consultar papéis de usuário (fail-closed): ${error.message}`);
+  }
+
+  const rolesObj = data?.value;
+  if (rolesObj && typeof rolesObj === "object" && !Array.isArray(rolesObj)) {
+    const mapped = String((rolesObj as Record<string, unknown>)[normalized] || "")
+      .trim()
+      .toLowerCase();
+    if (mapped === "admin" || mapped === "editor" || mapped === "viewer") {
+      return mapped;
+    }
+  }
+
+  if (normalized === "paula@lumen.com.br") {
+    return "editor";
+  }
+
+  return "viewer";
+}
+
+/**
+ * Primary auth path: validates a personal self-service token against public.mcp_tokens (SHA-256 hash),
+ * verifies live user existence and ban status in auth.users, and resolves current RBAC role.
+ */
+async function authenticateViaPersonalToken(
+  providedToken: string,
+  supabase: SupabaseClient,
+): Promise<ActorContext | null> {
+  const providedHash = await sha256Hex(providedToken);
+
+  const { data: row, error } = await supabase
+    .from("mcp_tokens")
+    .select("id, user_id, token_hash, last_used_at, revoked_at")
+    .eq("token_hash", providedHash)
+    .is("revoked_at", null)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Falha ao consultar mcp_tokens: ${error.message}`);
+  }
+  if (!row || !row.token_hash || !timingSafeStringEqualFixed(String(row.token_hash), providedHash)) {
+    return null;
+  }
+
+  const { data: userRes, error: userErr } = await supabase.auth.admin.getUserById(row.user_id);
+  if (userErr || !userRes?.user) {
+    return null;
+  }
+  if (isUserBanned(userRes.user)) {
+    return null;
+  }
+
+  const liveEmail = (userRes.user.email || "").trim().toLowerCase();
+  if (!liveEmail) {
+    return null;
+  }
+
+  const role = await resolveUserRole(supabase, liveEmail);
+
+  // Throttled non-blocking last_used_at touch (every 5 min) registered with EdgeRuntime.waitUntil
+  const lastUsedMs = row.last_used_at ? Date.parse(String(row.last_used_at)) : 0;
+  if (!lastUsedMs || Date.now() - lastUsedMs > LAST_USED_THROTTLE_MS) {
+    const nowIso = new Date().toISOString();
+    const touchPromise = Promise.resolve(
+      supabase
+        .from("mcp_tokens")
+        .update({ last_used_at: nowIso })
+        .eq("id", row.id)
+        .is("revoked_at", null),
+    )
+      .then(({ error: touchErr }) => {
+        if (touchErr) {
+          console.warn("[lumen-mcp] last_used_at touch skipped:", touchErr.message);
+        }
+      })
+      .catch((e: unknown) => console.warn("[lumen-mcp] last_used_at touch skipped:", e));
+
+    const rt = (
+      globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }
+    ).EdgeRuntime;
+    if (rt?.waitUntil) {
+      rt.waitUntil(touchPromise);
+    }
+  }
+
+  return {
+    userId: userRes.user.id,
+    email: liveEmail,
+    role,
+    actorLabel: `${liveEmail} (via Muse)`,
+  };
+}
+
+/**
+ * Legacy helper: resolves an active auth.users UUID by email (used only when legacy env secrets exist).
  */
 async function resolveActiveUserIdByEmail(
   supabase: SupabaseClient,
@@ -131,60 +275,12 @@ async function resolveActiveUserIdByEmail(
 }
 
 /**
- * Resolves effective role with exact fail-closed parity to private.current_user_role() in Postgres.
+ * Optional backward-compatible fallback for static env secrets (if ever configured).
  */
-async function resolveUserRole(
-  supabase: SupabaseClient,
-  email: string,
-): Promise<UserRole> {
-  const normalized = email.trim().toLowerCase();
-  if (
-    normalized === "alcides@lumen.com.br" ||
-    normalized === "neto_gurgel@hotmail.com"
-  ) {
-    return "admin";
-  }
-
-  const { data, error } = await supabase
-    .from("settings")
-    .select("value")
-    .eq("key", "user_roles")
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(`Falha ao consultar papéis de usuário (fail-closed): ${error.message}`);
-  }
-
-  const rolesObj = data?.value;
-  if (rolesObj && typeof rolesObj === "object" && !Array.isArray(rolesObj)) {
-    const mapped = String((rolesObj as Record<string, unknown>)[normalized] || "")
-      .trim()
-      .toLowerCase();
-    if (mapped === "admin" || mapped === "editor" || mapped === "viewer") {
-      return mapped;
-    }
-  }
-
-  if (normalized === "paula@lumen.com.br") {
-    return "editor";
-  }
-
-  return "viewer";
-}
-
-/**
- * Authenticates the incoming request against configured per-user Edge Function secrets.
- * Always evaluates all configured tokens and fails closed if duplicate secrets exist.
- */
-export async function authenticateRequest(
-  req: Request,
+async function authenticateViaLegacyEnvSecrets(
+  providedToken: string,
   supabase: SupabaseClient,
 ): Promise<ActorContext | null> {
-  const providedToken = extractBearerToken(req);
-  if (!providedToken || providedToken.length < MIN_TOKEN_LENGTH) {
-    return null;
-  }
-
   const candidates: Array<{ envKey: string; email: string }> = [
     { envKey: "LUMEN_MCP_TOKEN_ALCIDES", email: "alcides@lumen.com.br" },
     { envKey: "LUMEN_MCP_TOKEN_PAULA", email: "paula@lumen.com.br" },
@@ -195,9 +291,7 @@ export async function authenticateRequest(
 
   for (const candidate of candidates) {
     const expected = (Deno.env.get(candidate.envKey) || "").trim();
-    if (expected.length < MIN_TOKEN_LENGTH) {
-      continue;
-    }
+    if (expected.length < MIN_TOKEN_LENGTH) continue;
     const isMatch = await timingSafeTokenEqual(providedToken, expected);
     if (isMatch) {
       matchCount++;
@@ -210,15 +304,10 @@ export async function authenticateRequest(
       "Configuração insegura: LUMEN_MCP_TOKEN_ALCIDES e LUMEN_MCP_TOKEN_PAULA não podem ter o mesmo valor.",
     );
   }
-
-  if (!matchedEmail) {
-    return null;
-  }
+  if (!matchedEmail) return null;
 
   const userId = await resolveActiveUserIdByEmail(supabase, matchedEmail);
-  if (!userId) {
-    return null;
-  }
+  if (!userId) return null;
 
   const role = await resolveUserRole(supabase, matchedEmail);
   return {
@@ -227,6 +316,28 @@ export async function authenticateRequest(
     role,
     actorLabel: `${matchedEmail} (via Muse)`,
   };
+}
+
+/**
+ * Authenticates the incoming MCP request:
+ * 1) Personal self-service keys from public.mcp_tokens (any user)
+ * 2) Optional legacy env secrets fallback
+ */
+export async function authenticateRequest(
+  req: Request,
+  supabase: SupabaseClient,
+): Promise<ActorContext | null> {
+  const providedToken = extractBearerToken(req);
+  if (!providedToken || providedToken.length < MIN_TOKEN_LENGTH) {
+    return null;
+  }
+
+  const personalActor = await authenticateViaPersonalToken(providedToken, supabase);
+  if (personalActor) {
+    return personalActor;
+  }
+
+  return await authenticateViaLegacyEnvSecrets(providedToken, supabase);
 }
 
 /**

@@ -166,8 +166,12 @@ class ApplicationController {
     // 1. Is any modal overlay active?
     if (document.querySelector('.modal-overlay.active')) return true;
 
-    // 2. Is user actively reviewing/checking CSV reconciliation rows or holding unsaved recurring batch edits?
+    // 2. Is user actively reviewing/checking CSV reconciliation rows, holding unsaved recurring batch edits,
+    //    or copying a newly revealed one-time MCP key in Settings?
     if (this.state.currentTab === 'import' && this.state.importState && this.state.importState.status === 'validating') {
+      return true;
+    }
+    if (this.state.currentTab === 'settings' && this.state.mcpNewTokenReveal) {
       return true;
     }
     if (this.state.currentTab === 'recurring' && this.state.recurringState) {
@@ -256,7 +260,16 @@ class ApplicationController {
   async router() {
     const hash = window.location.hash || '#panel';
     const tabName = hash.substring(1);
+    const prevTab = this.state.currentTab;
     this.state.currentTab = tabName;
+
+    // Clear volatile one-time MCP key reveal whenever not on Settings
+    if (tabName !== 'settings') {
+      this.state.mcpNewTokenReveal = null;
+      if (prevTab === 'settings') {
+        this.state.mcpTokensLoaded = false;
+      }
+    }
 
     // Highlight active sidebar item
     document.querySelectorAll('.menu-item').forEach(el => el.classList.remove('active'));
@@ -547,6 +560,13 @@ class ApplicationController {
           else if (emailLower === 'paula@lumen.com.br') activeUser = "Paula";
           sessionStorage.setItem("lumen_active_user", activeUser);
 
+          this.state.mcpTokensReqSeq = (this.state.mcpTokensReqSeq || 0) + 1;
+          this.state.mcpNewTokenReveal = null;
+          this.state.mcpTokens = [];
+          this.state.mcpTokensLoaded = false;
+          this.state.mcpTokensLoading = false;
+          this.state.mcpCurrentUserId = null;
+          this.state.mcpTokensError = null;
           this.updateWelcomeText();
           this.updateSyncUI();
           this.renderActivePage();
@@ -597,6 +617,13 @@ class ApplicationController {
         if (confirm('Deseja mesmo desconectar do Supabase Cloud? O aplicativo voltará ao modo local offline.')) {
           try {
             await this.storage.logoutSupabase();
+            this.state.mcpTokensReqSeq = (this.state.mcpTokensReqSeq || 0) + 1;
+            this.state.mcpNewTokenReveal = null;
+            this.state.mcpTokens = [];
+            this.state.mcpTokensLoaded = false;
+            this.state.mcpTokensLoading = false;
+            this.state.mcpCurrentUserId = null;
+            this.state.mcpTokensError = null;
             await this.app.init(); // Reload from localStorage
             this.updateSyncUI();
             const warningBar = document.getElementById('demo-warning-bar');
@@ -615,6 +642,7 @@ class ApplicationController {
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
         if (confirm("Deseja mesmo sair da sua conta e desconectar do Supabase?")) {
+          this.state.mcpNewTokenReveal = null;
           try {
             await this.storage.logoutSupabase();
             window.location.reload(); // Hard reload to clear state and show login screen

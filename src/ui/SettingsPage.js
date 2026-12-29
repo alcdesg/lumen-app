@@ -9,10 +9,26 @@ class SettingsPage {
       const themeCasal = localStorage.getItem("lumen_theme_Casal") || "dark";
 
       const isSbConnected = app.storage.isSupabaseConnected();
-      const sbUrl = localStorage.getItem("lumen_supabase_url") || "";
-      const sbKey = localStorage.getItem("lumen_supabase_key") || "";
+      const sbUrl = app.storage._clientUrl || localStorage.getItem("lumen_supabase_url") || (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || "";
+      const sbKey = app.storage._clientKey || localStorage.getItem("lumen_supabase_key") || (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || "";
       const sbEmail = app.storage.currentUserEmail || localStorage.getItem("lumen_supabase_email") || "";
       const isAdmin = app.isAdmin();
+      const mcpEndpointUrl = isSbConnected ? app.storage.getMcpEndpointUrl() : "";
+      const roleLabelUser = app.userRole === 'admin'
+        ? 'Administrador (acesso completo)'
+        : (app.userRole === 'editor' ? 'Editor (leitura e edição)' : 'Leitor (somente consulta)');
+
+      const allMcpTokens = Array.isArray(state.mcpTokens) ? state.mcpTokens : [];
+      const currentAuthUserId = state.mcpCurrentUserId || null;
+      const ownMcpTokens = currentAuthUserId
+        ? allMcpTokens.filter(t => t.user_id === currentAuthUserId)
+        : allMcpTokens.filter(t => (t.user_email || '').toLowerCase() === sbEmail.toLowerCase());
+      const otherMcpTokens = isAdmin
+        ? allMcpTokens.filter(t => currentAuthUserId
+          ? t.user_id !== currentAuthUserId
+          : (t.user_email || '').toLowerCase() !== sbEmail.toLowerCase())
+        : [];
+      const revealedToken = state.mcpNewTokenReveal || null;
 
       return `
         <div class="settings-container animate-fade-in" style="display:flex; flex-direction:column; gap:24px; max-width: 600px; margin: 0 auto; padding: 20px 0;">
@@ -127,6 +143,146 @@ class SettingsPage {
             </form>
           `}
         </div>
+
+        ${isSbConnected ? `
+        <!-- Integração Meta Muse IA (Remote MCP Server — Self-Service para qualquer usuário) -->
+        <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
+          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+            <span>Integração Meta Muse IA (MCP)</span>
+            <span style="font-size: 11px; padding: 4px 8px; border-radius: 4px; font-weight: bold; background: var(--color-income-bg); color: var(--color-income);">
+              Autônomo por Usuário
+            </span>
+          </h4>
+
+          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+            Conecte seu próprio <strong>Meta Muse IA</strong> (App, Web ou WhatsApp) ou qualquer cliente MCP ao Lumen.
+            Cada chave pertence exclusivamente ao seu login (<strong>${escapeHtml(sbEmail)}</strong>) e herda automaticamente seu perfil: <strong>${escapeHtml(roleLabelUser)}</strong>.
+          </p>
+
+          <!-- Endpoint URL -->
+          <div style="display: flex; flex-direction: column; gap: 6px; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px;">
+            <span style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">URL do Servidor MCP (Streamable HTTP)</span>
+            <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+              <code id="mcp-endpoint-url-text" style="flex: 1; font-size: 11px; color: var(--text-main); word-break: break-all; background: var(--bg-sidebar); padding: 6px 8px; border-radius: 4px; border: 1px solid var(--border-color);">${escapeHtml(mcpEndpointUrl)}</code>
+              <button type="button" id="btn-copy-mcp-url" class="btn btn-secondary" style="padding: 6px 10px; font-size: 11px; white-space: nowrap;">Copiar URL</button>
+            </div>
+          </div>
+
+          ${revealedToken ? `
+            <!-- One-Time Plaintext Token Reveal Banner (RAM-only, cleared on dismiss or navigation) -->
+            <div style="border: 1px solid var(--color-income); background: hsla(145, 65%, 45%, 0.08); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px;">
+              <div style="font-size: 12px; font-weight: 700; color: var(--color-income);">
+                Chave "${escapeHtml(revealedToken.label)}" gerada com sucesso — copie agora!
+              </div>
+              <p style="font-size: 11px; color: var(--text-secondary); margin: 0; line-height: 1.45;">
+                Por segurança, apenas o hash SHA-256 foi salvo no banco. Esta chave <strong>não será exibida novamente</strong> depois que você sair desta tela. Cole-a apenas no cofre seguro (<em>Secure Credentials Store</em>) do Meta Muse.
+              </p>
+              <code style="font-size: 11px; color: var(--text-main); background: var(--bg-base); padding: 8px 10px; border-radius: 4px; border: 1px solid var(--border-color); word-break: break-all; user-select: all;">${escapeHtml(revealedToken.token)}</code>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button type="button" id="btn-copy-mcp-secret" class="btn btn-primary" style="padding: 7px 12px; font-size: 12px;">Copiar Chave</button>
+                <button type="button" id="btn-copy-mcp-prompt" class="btn btn-secondary" style="padding: 7px 12px; font-size: 12px;">Copiar Prompt para o Muse</button>
+                <button type="button" id="btn-dismiss-mcp-reveal" class="btn btn-secondary" style="padding: 7px 12px; font-size: 12px; margin-left: auto;">Já copiei — Ocultar</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <!-- Generate New Key Form -->
+          <form id="mcp-create-token-form" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end;">
+            <div style="flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 4px;">
+              <label for="mcp-token-label" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Apelido da nova chave</label>
+              <input type="text" id="mcp-token-label" maxlength="80" placeholder="Ex.: WhatsApp Alcides, Muse Celular" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+            </div>
+            <button type="submit" id="btn-mcp-generate-token" class="btn btn-primary" style="padding: 8px 14px; font-size: 12px; font-weight: 600; white-space: nowrap;">
+              Gerar Chave
+            </button>
+          </form>
+
+          <!-- Active Own Keys Table -->
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Suas Chaves Ativas (${ownMcpTokens.length})</span>
+              <button type="button" id="btn-copy-mcp-prompt-quick" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11px; height: auto;">Copiar Prompt do Muse</button>
+            </div>
+
+            ${!state.mcpTokensLoaded ? `
+              <div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 10px 0;">
+                Carregando chaves de integração...
+              </div>
+            ` : (state.mcpTokensError ? `
+              <div style="font-size: 12px; color: var(--color-expense); padding: 8px; border: 1px solid var(--color-expense-bg); border-radius: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                <span>${escapeHtml(state.mcpTokensError)}</span>
+                <button type="button" id="btn-retry-mcp-tokens" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11px; white-space: nowrap;">Tentar novamente</button>
+              </div>
+            ` : (ownMcpTokens.length === 0 ? `
+              <div style="font-size: 12px; color: var(--text-muted); padding: 10px; background: rgba(255,255,255,0.02); border: 1px dashed var(--border-color); border-radius: 6px;">
+                Nenhuma chave ativa ainda. Crie sua primeira chave acima para conectar o Meta Muse ao Lumen.
+              </div>
+            ` : `
+              <div style="overflow-x: auto; width: 100%;">
+                <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+                  <thead>
+                    <tr style="border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-weight: 600;">
+                      <th style="padding: 6px 4px;">Apelido</th>
+                      <th style="padding: 6px 4px;">Prefixo</th>
+                      <th style="padding: 6px 4px;">Último Uso</th>
+                      <th style="padding: 6px 4px; text-align: right;">Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${ownMcpTokens.map(tk => {
+                      const lastUsed = tk.last_used_at ? new Date(tk.last_used_at).toLocaleString('pt-BR') : 'Nunca usada';
+                      return `
+                        <tr style="border-bottom: 1px solid var(--border-color);">
+                          <td style="padding: 8px 4px; font-weight: 600;">${escapeHtml(tk.label)}</td>
+                          <td style="padding: 8px 4px; font-family: monospace; color: var(--text-secondary);">${escapeHtml(tk.token_prefix)}...</td>
+                          <td style="padding: 8px 4px; color: var(--text-secondary); font-size: 11px;">${escapeHtml(lastUsed)}</td>
+                          <td style="padding: 8px 4px; text-align: right;">
+                            <button type="button" class="btn btn-delete revoke-mcp-token-btn" data-token-id="${escapeHtml(tk.id)}" data-token-label="${escapeHtml(tk.label)}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Revogar</button>
+                          </td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            `))}
+          </div>
+
+          ${isAdmin && state.mcpTokensLoaded && otherMcpTokens.length > 0 ? `
+            <!-- Admin Emergency Revocation List for Other Family Users -->
+            <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--border-color);">
+              <span style="font-size: 12px; font-weight: 600; color: var(--color-warning);">Chaves de Outros Usuários (Revogação de Emergência — Admin)</span>
+              <div style="overflow-x: auto; width: 100%;">
+                <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+                  <thead>
+                    <tr style="border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-weight: 600;">
+                      <th style="padding: 6px 4px;">Usuário</th>
+                      <th style="padding: 6px 4px;">Apelido</th>
+                      <th style="padding: 6px 4px;">Último Uso</th>
+                      <th style="padding: 6px 4px; text-align: right;">Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${otherMcpTokens.map(tk => {
+                      const lastUsed = tk.last_used_at ? new Date(tk.last_used_at).toLocaleString('pt-BR') : 'Nunca usada';
+                      return `
+                        <tr style="border-bottom: 1px solid var(--border-color);">
+                          <td style="padding: 8px 4px; font-family: monospace; font-size: 11px;">${escapeHtml(tk.user_email)}</td>
+                          <td style="padding: 8px 4px;">${escapeHtml(tk.label)} <span style="font-family: monospace; color: var(--text-muted); font-size: 10px;">(${escapeHtml(tk.token_prefix)}...)</span></td>
+                          <td style="padding: 8px 4px; color: var(--text-secondary); font-size: 11px;">${escapeHtml(lastUsed)}</td>
+                          <td style="padding: 8px 4px; text-align: right;">
+                            <button type="button" class="btn btn-delete revoke-mcp-token-btn" data-token-id="${escapeHtml(tk.id)}" data-token-label="${escapeHtml(tk.label + ' (' + tk.user_email + ')')}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Revogar</button>
+                          </td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+        ` : ''}
 
         ${isAdmin ? `
         <!-- JSON Backup Import Card (Admin Only) -->
@@ -402,6 +558,13 @@ class SettingsPage {
 
             // Log into Supabase
             await appInstance.storage.loginSupabase(url, key, email, pass, true);
+            state.mcpTokensReqSeq = (state.mcpTokensReqSeq || 0) + 1;
+            state.mcpNewTokenReveal = null;
+            state.mcpTokens = [];
+            state.mcpTokensLoaded = false;
+            state.mcpTokensLoading = false;
+            state.mcpCurrentUserId = null;
+            state.mcpTokensError = null;
 
             // Force load of fresh database records from Cloud
             await app.init();
@@ -446,6 +609,13 @@ class SettingsPage {
           if (confirm("Deseja mesmo desconectar do Supabase Cloud? O aplicativo voltará ao modo local offline.")) {
             try {
               await appInstance.storage.logoutSupabase();
+              state.mcpTokensReqSeq = (state.mcpTokensReqSeq || 0) + 1;
+              state.mcpNewTokenReveal = null;
+              state.mcpTokens = [];
+              state.mcpTokensLoaded = false;
+              state.mcpTokensLoading = false;
+              state.mcpCurrentUserId = null;
+              state.mcpTokensError = null;
               
               // Reinitialize local state from LocalStorage
               await app.init();
@@ -675,6 +845,184 @@ class SettingsPage {
       });
     }
 
+    // 9.5 Self-Service Meta Muse IA (MCP) Keys Management
+    const copyToClipboard = async (text, successMsg) => {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          try {
+            ta.focus();
+            ta.select();
+            document.execCommand("copy");
+          } finally {
+            ta.value = "";
+            if (ta.parentNode) ta.parentNode.removeChild(ta);
+          }
+        }
+        alert(successMsg);
+      } catch (err) {
+        alert("Não foi possível copiar automaticamente. Selecione o texto e copie manualmente (Ctrl+C).");
+      }
+    };
+
+    const buildMusePrompt = () => {
+      const endpoint = app.storage.getMcpEndpointUrl();
+      return (
+        `Conecte-se ao servidor MCP remoto do meu controlador financeiro Lumen na URL ${endpoint} ` +
+        `usando transporte Streamable HTTP e autenticação Bearer Token. ` +
+        `Peça minha chave pessoal no cofre seguro (Secure Credentials Store) e, assim que conectar, ` +
+        `chame a ferramenta whoami para confirmar minha identidade e nível de acesso.`
+      );
+    };
+
+    if (app.storage.isSupabaseConnected() && !state.mcpTokensLoaded && !state.mcpTokensLoading) {
+      const reqSeq = (state.mcpTokensReqSeq || 0) + 1;
+      state.mcpTokensReqSeq = reqSeq;
+      state.mcpTokensLoading = true;
+      state.mcpTokensError = null;
+      app.storage.listMcpTokens().then(({ currentUserId, tokens }) => {
+        if (state.mcpTokensReqSeq !== reqSeq || !app.storage.isSupabaseConnected()) return;
+        state.mcpCurrentUserId = currentUserId;
+        state.mcpTokens = tokens;
+        state.mcpTokensLoaded = true;
+        state.mcpTokensLoading = false;
+        if (state.currentTab === 'settings') {
+          appInstance.renderActivePage();
+        }
+      }).catch(err => {
+        if (state.mcpTokensReqSeq !== reqSeq || !app.storage.isSupabaseConnected()) return;
+        console.error("Falha ao carregar chaves MCP:", err);
+        state.mcpTokensError = err.message || "Falha ao carregar chaves de integração.";
+        state.mcpTokensLoaded = true;
+        state.mcpTokensLoading = false;
+        if (state.currentTab === 'settings') {
+          appInstance.renderActivePage();
+        }
+      });
+    }
+
+    const btnRetryMcpTokens = document.getElementById("btn-retry-mcp-tokens");
+    if (btnRetryMcpTokens) {
+      btnRetryMcpTokens.addEventListener("click", () => {
+        state.mcpTokensLoaded = false;
+        state.mcpTokensLoading = false;
+        state.mcpTokensError = null;
+        appInstance.renderActivePage();
+      });
+    }
+
+    const btnCopyMcpUrl = document.getElementById("btn-copy-mcp-url");
+    if (btnCopyMcpUrl) {
+      btnCopyMcpUrl.addEventListener("click", () => {
+        copyToClipboard(app.storage.getMcpEndpointUrl(), "URL do servidor MCP copiada!");
+      });
+    }
+
+    const btnCopyMcpSecret = document.getElementById("btn-copy-mcp-secret");
+    if (btnCopyMcpSecret) {
+      btnCopyMcpSecret.addEventListener("click", () => {
+        if (state.mcpNewTokenReveal && state.mcpNewTokenReveal.token) {
+          copyToClipboard(
+            state.mcpNewTokenReveal.token,
+            "Chave copiada! Cole-a apenas no cofre seguro (Secure Credentials Store) do Meta Muse."
+          );
+        }
+      });
+    }
+
+    const handleCopyMusePrompt = () => {
+      copyToClipboard(
+        buildMusePrompt(),
+        "Prompt pronto copiado! Cole no chat do Meta Muse (sem colar a chave no texto do chat)."
+      );
+    };
+    const btnCopyMcpPrompt = document.getElementById("btn-copy-mcp-prompt");
+    if (btnCopyMcpPrompt) btnCopyMcpPrompt.addEventListener("click", handleCopyMusePrompt);
+    const btnCopyMcpPromptQuick = document.getElementById("btn-copy-mcp-prompt-quick");
+    if (btnCopyMcpPromptQuick) btnCopyMcpPromptQuick.addEventListener("click", handleCopyMusePrompt);
+
+    const btnDismissMcpReveal = document.getElementById("btn-dismiss-mcp-reveal");
+    if (btnDismissMcpReveal) {
+      btnDismissMcpReveal.addEventListener("click", () => {
+        state.mcpNewTokenReveal = null;
+        appInstance.renderActivePage();
+        appInstance.flushPendingSyncIfIdle();
+      });
+    }
+
+    const mcpCreateForm = document.getElementById("mcp-create-token-form");
+    if (mcpCreateForm) {
+      mcpCreateForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const labelInput = document.getElementById("mcp-token-label");
+        const submitBtn = document.getElementById("btn-mcp-generate-token");
+        const label = labelInput ? labelInput.value.trim() : "";
+        if (!label) {
+          alert("Informe um apelido para identificar esta chave.");
+          return;
+        }
+
+        const originalText = submitBtn ? submitBtn.textContent : "Gerar Chave";
+        if (submitBtn) {
+          submitBtn.textContent = "Gerando...";
+          submitBtn.setAttribute("disabled", "true");
+        }
+
+        try {
+          const { token, record } = await app.storage.createMcpToken(label);
+          if (state.currentTab === 'settings' && app.storage.isSupabaseConnected()) {
+            state.mcpNewTokenReveal = { id: record.id, token, label: record.label };
+            if (state.mcpTokensLoaded && Array.isArray(state.mcpTokens)) {
+              state.mcpTokens = [record, ...state.mcpTokens];
+              if (!state.mcpCurrentUserId) state.mcpCurrentUserId = record.user_id;
+            } else {
+              state.mcpTokensLoaded = false;
+              state.mcpTokensLoading = false;
+            }
+            appInstance.renderActivePage();
+          }
+        } catch (err) {
+          alert("Não foi possível gerar a chave: " + err.message);
+        } finally {
+          if (submitBtn) {
+            submitBtn.textContent = originalText;
+            submitBtn.removeAttribute("disabled");
+          }
+        }
+      });
+    }
+
+    const revokeMcpBtns = document.querySelectorAll(".revoke-mcp-token-btn");
+    revokeMcpBtns.forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const tokenId = btn.getAttribute("data-token-id");
+        const tokenLabel = btn.getAttribute("data-token-label") || "esta chave";
+        if (!confirm(`Revogar a chave "${tokenLabel}"?\n\nO Meta Muse conectado com essa chave perderá acesso ao Lumen imediatamente.`)) {
+          return;
+        }
+        try {
+          await app.storage.revokeMcpToken(tokenId);
+          if (state.mcpNewTokenReveal && state.mcpNewTokenReveal.id === tokenId) {
+            state.mcpNewTokenReveal = null;
+          }
+          if (Array.isArray(state.mcpTokens)) {
+            state.mcpTokens = state.mcpTokens.filter(t => t.id !== tokenId);
+          }
+          alert(`Chave "${tokenLabel}" revogada com sucesso.`);
+          appInstance.renderActivePage();
+          appInstance.flushPendingSyncIfIdle();
+        } catch (err) {
+          alert("Erro ao revogar chave: " + err.message);
+        }
+      });
+    });
+
     // 10. Handle Signup Form Submit (Create New User)
     const signupForm = document.getElementById("settings-signup-form");
     if (signupForm) {
@@ -741,6 +1089,8 @@ class SettingsPage {
 
               alert(`Usuário ${userEmail} excluído com sucesso!`);
               state.usersListLoaded = false; // Força recarregar lista
+              state.mcpTokensLoaded = false;
+              state.mcpTokensLoading = false;
               appInstance.renderActivePage();
             } catch (err) {
               alert("Erro ao excluir usuário: " + err.message);

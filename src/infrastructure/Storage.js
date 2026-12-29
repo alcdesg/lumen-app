@@ -1034,4 +1034,206 @@ class Storage {
       });
     });
   }
+
+  // --- Self-Service Personal MCP Keys (Meta Muse IA / MCP Clients) ---
+
+  /**
+   * Computes standard FIPS 180-4 SHA-256 hex digest (uses WebCrypto when available,
+   * with pure-JS fallback so file:// protocol in local desktop usage works seamlessly).
+   */
+  static async sha256Hex(text) {
+    const data = new TextEncoder().encode(String(text));
+
+    if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+      const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+      const bytes = new Uint8Array(hashBuffer);
+      let hex = "";
+      for (let i = 0; i < bytes.length; i++) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+      }
+      return hex;
+    }
+
+    // Pure-JS FIPS 180-4 SHA-256 fallback (for non-secure file:// origins)
+    const K = new Uint32Array([
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]);
+
+    const bitLen = data.length * 8;
+    const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+    const padded = new Uint8Array(paddedLen);
+    padded.set(data);
+    padded[data.length] = 0x80;
+    const view = new DataView(padded.buffer);
+    view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+    view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+    for (let offset = 0; offset < paddedLen; offset += 64) {
+      for (let i = 0; i < 16; i++) {
+        w[i] = view.getUint32(offset + i * 4, false);
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+
+        h = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+
+    return [h0, h1, h2, h3, h4, h5, h6, h7]
+      .map(n => n.toString(16).padStart(8, "0"))
+      .join("");
+  }
+
+  /**
+   * Generates a 256-bit cryptographically random personal MCP token (lmn_<43 base64url chars>).
+   */
+  static generatePersonalMcpToken() {
+    if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+      throw new Error("Gerador criptográfico indisponível neste navegador.");
+    }
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const base64url = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return `lmn_${base64url}`;
+  }
+
+  /**
+   * Returns the Remote MCP Server endpoint URL derived from the active Supabase project URL.
+   */
+  getMcpEndpointUrl() {
+    const raw =
+      this._clientUrl ||
+      localStorage.getItem("lumen_supabase_url") ||
+      (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) ||
+      "";
+    const clean = raw.trim().replace(/\/$/, "").replace(/\/rest\/v1$/, "");
+    return clean ? `${clean}/functions/v1/lumen-mcp` : "";
+  }
+
+  /**
+   * Lists personal MCP keys (and all family keys when authenticated user is admin).
+   * Selects ONLY non-sensitive metadata columns (token_hash is inaccessible via column-level grants).
+   */
+  async listMcpTokens() {
+    if (!this.supabase || !this.isUsingSupabase) {
+      return { currentUserId: null, tokens: [] };
+    }
+    const { data: authData, error: authErr } = await this.supabase.auth.getUser();
+    if (authErr || !authData?.user) {
+      throw new Error("Sessão Supabase não autenticada. Faça login novamente.");
+    }
+    const { data, error } = await this.supabase
+      .from("mcp_tokens")
+      .select("id, user_id, user_email, label, token_prefix, created_at, last_used_at, revoked_at")
+      .is("revoked_at", null)
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      throw new Error(`Erro ao listar chaves de integração: ${error.message}`);
+    }
+    return {
+      currentUserId: authData.user.id,
+      tokens: data || []
+    };
+  }
+
+  /**
+   * Generates a new personal MCP key for the currently authenticated user, stores only its SHA-256 hash,
+   * and returns the plaintext token once for volatile display.
+   */
+  async createMcpToken(label) {
+    if (!this.supabase || !this.isUsingSupabase) {
+      throw new Error("Conecte-se ao Supabase Cloud para gerar chaves do Muse IA.");
+    }
+    const cleanLabel = String(label || "").trim();
+    if (cleanLabel.length < 1 || cleanLabel.length > 80) {
+      throw new Error("Informe um apelido entre 1 e 80 caracteres (ex.: WhatsApp Alcides).");
+    }
+
+    const { data: authData, error: authErr } = await this.supabase.auth.getUser();
+    if (authErr || !authData?.user || !authData.user.email) {
+      throw new Error("Sessão expirada ou inválida. Faça login novamente no Supabase.");
+    }
+
+    const rawToken = Storage.generatePersonalMcpToken();
+    const tokenHash = await Storage.sha256Hex(rawToken);
+    const tokenPrefix = rawToken.slice(0, 12);
+
+    const { data, error } = await this.supabase
+      .from("mcp_tokens")
+      .insert({
+        user_id: authData.user.id,
+        user_email: authData.user.email.trim().toLowerCase(),
+        label: cleanLabel,
+        token_prefix: tokenPrefix,
+        token_hash: tokenHash
+      })
+      .select("id, user_id, user_email, label, token_prefix, created_at, last_used_at, revoked_at")
+      .single();
+
+    if (error) {
+      throw new Error(error.message || "Falha ao salvar chave de integração.");
+    }
+
+    return {
+      token: rawToken,
+      record: data
+    };
+  }
+
+  /**
+   * Revokes an active personal MCP key immediately (own key, or any key for admin emergency revocation).
+   */
+  async revokeMcpToken(tokenId) {
+    if (!this.supabase || !this.isUsingSupabase) {
+      throw new Error("Conecte-se ao Supabase Cloud para revogar chaves.");
+    }
+    const { data, error } = await this.supabase
+      .from("mcp_tokens")
+      .update({ revoked_at: new Date().toISOString() })
+      .eq("id", tokenId)
+      .is("revoked_at", null)
+      .select("id, revoked_at");
+
+    if (error) {
+      throw new Error(`Erro ao revogar chave: ${error.message}`);
+    }
+    if (!data || data.length === 0) {
+      throw new Error("Chave não encontrada, já revogada ou sem permissão.");
+    }
+    return data[0];
+  }
 }

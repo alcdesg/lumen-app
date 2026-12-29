@@ -6,7 +6,7 @@
  *
  * Security & Integrity:
  * - Deployed with verify_jwt = false; per-request constant-time Bearer Token auth
- * - 2 separate tokens: Alcides (admin) and Paula (editor) in Supabase Secrets
+ * - Self-service multi-user personal keys in public.mcp_tokens (SHA-256 hash) + optional legacy fallback
  * - Fail-closed RBAC, explicit allowed_emails isolation, streaming body size limit
  * - ACID Postgres RPCs for append-only transaction versioning & scenario promotion
  * - Compact JSON responses and bounded list tools optimized for WhatsApp/Muse context windows
@@ -230,7 +230,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
     {
       title: "Quem está autenticado",
       description:
-        "Retorna o usuário autenticado no Lumen (Alcides ou Paula), seu papel (admin/editor/viewer), a data atual no fuso de Brasília e contagem de contas e categorias ativas.",
+        "Retorna o usuário autenticado no Lumen, seu papel (admin/editor/viewer), a data atual no fuso de Brasília e contagem de contas e categorias ativas.",
       inputSchema: z.object({}),
       annotations: READ_ANNOTATIONS,
     },
