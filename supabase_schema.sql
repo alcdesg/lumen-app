@@ -230,15 +230,21 @@ security invoker
 set search_path = ''
 as $$
 declare
-  v_batch record;
+  v_batch public.batches%rowtype;
   v_tx_id text;
-  v_latest record;
-  v_prev record;
+  v_latest public.transactions%rowtype;
+  v_prev public.transactions%rowtype;
+  v_has_prev boolean := false;
   v_next_version integer;
   v_actor_email text;
 begin
   if auth.uid() is null or private.current_user_role() not in ('admin', 'editor') then
     raise exception 'Permissão negada: apenas administradores ou editores podem reverter lotes.'
+      using errcode = '42501';
+  end if;
+
+  if not private.can_access_batch(target_batch_id) then
+    raise exception 'Lote % não encontrado ou sem permissão.', target_batch_id
       using errcode = '42501';
   end if;
 
@@ -270,6 +276,7 @@ begin
       union
       select unnest(coalesce(v_batch.transaction_ids, '{}'::text[])) as tx_id
     ) combined
+    order by tx_id
   loop
     select * into v_latest
     from public.transactions
@@ -288,9 +295,11 @@ begin
     from public.transactions
     where id = v_tx_id
       and version < v_latest.version
+      and is_deleted = false
       and coalesce(import_batch_id, '') <> target_batch_id
     order by version desc
     limit 1;
+    v_has_prev := found;
 
     update public.transactions
     set is_active = false,
@@ -298,7 +307,7 @@ begin
         updated_at = now()
     where id = v_tx_id and version = v_latest.version;
 
-    if found and v_prev.id is not null then
+    if v_has_prev then
       insert into public.transactions (
         id, version, account_id, category_id, description, amount, date, status,
         is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
@@ -426,7 +435,9 @@ begin
       coalesce((v_upd ->> 'amount')::numeric, v_latest.amount),
       coalesce(v_upd ->> 'date', v_latest.date),
       coalesce(v_upd ->> 'status', v_latest.status),
-      v_next_active, v_next_deleted, v_latest.parent_id, v_latest.import_batch_id, null,
+      v_next_active, v_next_deleted, v_latest.parent_id,
+      coalesce(v_upd ->> 'import_batch_id', v_latest.import_batch_id),
+      null,
       coalesce(v_upd ->> 'member', v_latest.member),
       coalesce(v_upd ->> 'transfer_group_id', v_latest.transfer_group_id),
       v_latest.created_at, v_now, p_actor_label, coalesce(v_latest.user_id, p_user_id)
@@ -648,10 +659,93 @@ create policy "categories_delete_admin" on public.categories
   for delete to authenticated
   using ((select private.current_user_role()) = 'admin');
 
--- Batches
+-- Batches (Fail-Closed Privacy Helper + RLS)
+create or replace function private.can_access_batch(p_batch_id text)
+returns boolean
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_role text;
+  v_email text;
+  v_batch public.batches%rowtype;
+  v_total_txs integer := 0;
+  v_inaccessible_txs integer := 0;
+  v_unresolved_ids integer := 0;
+begin
+  if auth.uid() is null then
+    return false;
+  end if;
+
+  v_role := private.current_user_role();
+  if v_role = 'admin' then
+    return true;
+  end if;
+
+  select * into v_batch from public.batches where id = p_batch_id;
+  if not found then
+    return false;
+  end if;
+
+  v_email := lower(trim(coalesce(auth.jwt() ->> 'email', '')));
+
+  with linked_ids as (
+    select distinct tx_id from (
+      select t.id as tx_id from public.transactions t where t.import_batch_id = p_batch_id
+      union
+      select unnest(coalesce(v_batch.transaction_ids, '{}'::text[])) as tx_id
+    ) u
+  ),
+  checked as (
+    select
+      l.tx_id,
+      exists (select 1 from public.transactions t where t.id = l.tx_id) as has_rows,
+      exists (
+        select 1
+        from public.transactions t
+        left join public.accounts a on a.id = t.account_id
+        where t.id = l.tx_id
+          and (
+            a.id is null
+            or (
+              coalesce(array_length(a.allowed_emails, 1), 0) > 0
+              and not exists (
+                select 1 from unnest(a.allowed_emails) as e
+                where lower(trim(e)) = v_email
+              )
+            )
+          )
+      ) as has_inaccessible
+    from linked_ids l
+  )
+  select
+    count(*),
+    count(*) filter (where has_inaccessible),
+    count(*) filter (where not has_rows)
+  into v_total_txs, v_inaccessible_txs, v_unresolved_ids
+  from checked;
+
+  if v_inaccessible_txs > 0 then
+    return false;
+  end if;
+
+  if v_total_txs = 0 or v_unresolved_ids > 0 then
+    return v_batch.user_id = auth.uid();
+  end if;
+
+  return true;
+end;
+$$;
+
+revoke all on function private.can_access_batch(text) from public;
+revoke all on function private.can_access_batch(text) from anon;
+grant execute on function private.can_access_batch(text) to authenticated;
+
 create policy "batches_select_authenticated" on public.batches
   for select to authenticated
-  using ((select auth.uid()) is not null);
+  using (private.can_access_batch(id));
 
 create policy "batches_insert_editors" on public.batches
   for insert to authenticated
@@ -659,8 +753,14 @@ create policy "batches_insert_editors" on public.batches
 
 create policy "batches_update_editors" on public.batches
   for update to authenticated
-  using ((select private.current_user_role()) in ('admin', 'editor'))
-  with check ((select private.current_user_role()) in ('admin', 'editor'));
+  using (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and private.can_access_batch(id)
+  )
+  with check (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and private.can_access_batch(id)
+  );
 
 create policy "batches_delete_admin" on public.batches
   for delete to authenticated
@@ -1305,3 +1405,134 @@ revoke all on table public.mcp_idempotency_keys from public;
 revoke all on table public.mcp_idempotency_keys from anon;
 revoke all on table public.mcp_idempotency_keys from authenticated;
 grant select, insert, update, delete on table public.mcp_idempotency_keys to service_role;
+
+-- ====================================================================
+-- BLOCK 2 MIGRATIONS: SERVICE-ROLE ACID BATCH ROLLBACK RPC
+-- ====================================================================
+
+create or replace function public.mcp_rollback_import_batch(
+  target_batch_id text,
+  p_actor_label text,
+  p_user_id uuid
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_batch public.batches%rowtype;
+  v_tx_id text;
+  v_latest public.transactions%rowtype;
+  v_prev public.transactions%rowtype;
+  v_has_prev boolean := false;
+  v_next_version integer;
+  v_now timestamptz := now();
+  v_restored_count integer := 0;
+  v_deleted_count integer := 0;
+begin
+  if current_user not in ('service_role', 'postgres') then
+    raise exception 'Permissão negada: função restrita ao serviço interno.'
+      using errcode = '42501';
+  end if;
+
+  select * into v_batch
+  from public.batches
+  where id = target_batch_id
+  for update;
+
+  if not found then
+    raise exception 'CONFLICT: Lote % não encontrado.', target_batch_id;
+  end if;
+
+  if v_batch.status = 'rolled_back' then
+    raise exception 'CONFLICT: Lote % já foi revertido anteriormente.', target_batch_id;
+  end if;
+
+  update public.batches
+  set status = 'rolled_back',
+      created_by_user = p_actor_label
+  where id = target_batch_id;
+
+  for v_tx_id in
+    select distinct tx_id from (
+      select t.id as tx_id
+      from public.transactions t
+      where t.import_batch_id = target_batch_id
+      union
+      select unnest(coalesce(v_batch.transaction_ids, '{}'::text[])) as tx_id
+    ) combined
+    order by tx_id
+  loop
+    select * into v_latest
+    from public.transactions
+    where id = v_tx_id
+    order by version desc
+    limit 1
+    for update;
+
+    if not found or v_latest.is_deleted then
+      continue;
+    end if;
+
+    v_next_version := v_latest.version + 1;
+
+    select * into v_prev
+    from public.transactions
+    where id = v_tx_id
+      and version < v_latest.version
+      and is_deleted = false
+      and coalesce(import_batch_id, '') <> target_batch_id
+    order by version desc
+    limit 1;
+    v_has_prev := found;
+
+    update public.transactions
+    set is_active = false,
+        replaced_by_version = v_next_version,
+        updated_at = v_now
+    where id = v_tx_id and version = v_latest.version;
+
+    if v_has_prev then
+      insert into public.transactions (
+        id, version, account_id, category_id, description, amount, date, status,
+        is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+        member, transfer_group_id, created_at, updated_at, created_by_user, user_id
+      )
+      values (
+        v_prev.id, v_next_version, v_prev.account_id, v_prev.category_id, v_prev.description,
+        v_prev.amount, v_prev.date, v_prev.status,
+        true, false, v_prev.parent_id, v_prev.import_batch_id, null,
+        v_prev.member, v_prev.transfer_group_id, v_prev.created_at, v_now, p_actor_label, coalesce(v_prev.user_id, p_user_id)
+      );
+      v_restored_count := v_restored_count + 1;
+    else
+      insert into public.transactions (
+        id, version, account_id, category_id, description, amount, date, status,
+        is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+        member, transfer_group_id, created_at, updated_at, created_by_user, user_id
+      )
+      values (
+        v_latest.id, v_next_version, v_latest.account_id, v_latest.category_id, v_latest.description,
+        v_latest.amount, v_latest.date, v_latest.status,
+        false, true, v_latest.parent_id, v_latest.import_batch_id, null,
+        v_latest.member, v_latest.transfer_group_id, v_latest.created_at, v_now, p_actor_label, coalesce(v_latest.user_id, p_user_id)
+      );
+      v_deleted_count := v_deleted_count + 1;
+    end if;
+  end loop;
+
+  return jsonb_build_object(
+    'batch_id', target_batch_id,
+    'filename', v_batch.filename,
+    'status', 'rolled_back',
+    'restored_planned_count', v_restored_count,
+    'deleted_created_count', v_deleted_count
+  );
+end;
+$$;
+
+revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from public;
+revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from anon;
+revoke all on function public.mcp_rollback_import_batch(text, text, uuid) from authenticated;
+grant execute on function public.mcp_rollback_import_batch(text, text, uuid) to service_role;

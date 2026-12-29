@@ -277,7 +277,7 @@ function normalizeMemberSafe(member?: string | null): MemberName {
   return clean.slice(0, 40);
 }
 
-function validateAmountMatchesCategory(amount: number, category: CategoryRow): void {
+export function validateAmountMatchesCategory(amount: number, category: CategoryRow): void {
   if (category.type === "income" && amount <= 0) {
     throw new DomainError(
       `A categoria "${category.name}" é de Receita e exige valor positivo (> 0).`,
@@ -290,7 +290,7 @@ function validateAmountMatchesCategory(amount: number, category: CategoryRow): v
   }
 }
 
-function generatePrefixedId(prefix: string): string {
+export function generatePrefixedId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
@@ -332,7 +332,7 @@ function formatAccountForActor(acc: AccountRow, actor: ActorContext) {
   return base;
 }
 
-function rethrowRpcError(err: { message?: string } | null, context: string): never {
+export function rethrowRpcError(err: { message?: string } | null, context: string): never {
   const msg = err?.message || "Erro desconhecido no banco.";
   if (msg.startsWith("CONFLICT:")) {
     throw new DomainError(msg.replace(/^CONFLICT:\s*/, ""));
@@ -345,7 +345,7 @@ function rethrowRpcError(err: { message?: string } | null, context: string): nev
 // Paginated Data Loader (Deterministic, Bounded, Deduplicate-Before-Filter)
 // ============================================================================
 
-async function fetchAllRows<T>(
+export async function fetchAllRows<T>(
   supabase: SupabaseClient,
   table: string,
   orderBy: Array<{ column: string; ascending?: boolean }> = [],
@@ -603,7 +603,7 @@ export function resolveCategory(
 // ACID Batch Commit RPC Wrapper
 // ============================================================================
 
-interface RpcUpdatePayload {
+export interface RpcUpdatePayload {
   id: string;
   expected_version: number;
   allow_confirmed?: boolean;
@@ -615,12 +615,13 @@ interface RpcUpdatePayload {
   date?: string;
   status?: TransactionStatus;
   member?: MemberName;
+  import_batch_id?: string | null;
   transfer_group_id?: string | null;
   is_deleted?: boolean;
   is_active?: boolean;
 }
 
-interface RpcCreationPayload {
+export interface RpcCreationPayload {
   id: string;
   account_id: string;
   category_id: string;
@@ -629,10 +630,11 @@ interface RpcCreationPayload {
   date: string;
   status: TransactionStatus;
   member: MemberName;
+  import_batch_id?: string | null;
   transfer_group_id?: string | null;
 }
 
-async function commitTransactionBatchRpc(
+export async function commitTransactionBatchRpc(
   supabase: SupabaseClient,
   actor: ActorContext,
   updates: RpcUpdatePayload[],

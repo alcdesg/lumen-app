@@ -24,7 +24,12 @@ class PanelPage {
           <h3>Margem de Decisão ${HelpHint.render('O menor saldo projetado nos próximos 30 dias. Mostra quanto vocês podem gastar hoje sem estourar as contas futuras.')}</h3>
           <h2 style="color: var(--text-main);">Bem-vindo ao Lumen!</h2>
           <p>Comece cadastrando sua primeira conta bancária e categorias para acompanhar o saldo diário e a margem de decisão de 30 dias.</p>
-          ${app.canEdit() ? `<a href="#accounts" class="btn btn-primary" style="display:inline-flex; margin-top: 12px; padding: 8px 16px; font-size: 12px; text-decoration: none;">Cadastrar Primeira Conta →</a>` : ''}
+          ${app.canEdit() ? `
+            <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top: 12px;">
+              <button type="button" id="panel-launch-onboarding-btn" class="btn btn-primary" style="padding: 8px 16px; font-size: 12px;">✨ Assistente de Configuração (3 passos)</button>
+              <a href="#accounts" class="btn btn-secondary" style="display:inline-flex; padding: 8px 14px; font-size: 12px; text-decoration: none;">Ir para Contas →</a>
+            </div>
+          ` : ''}
         </div>
         <div class="decision-margin-bubble">
           <div class="decision-margin-title">Disponível Hoje</div>
@@ -577,5 +582,22 @@ class PanelPage {
         }
       });
     });
+
+    const launchOnboardingBtn = document.getElementById('panel-launch-onboarding-btn');
+    if (launchOnboardingBtn && typeof OnboardingWizard !== 'undefined') {
+      launchOnboardingBtn.addEventListener('click', () => {
+        OnboardingWizard.open(app, appInstance);
+      });
+    }
+
+    // Auto-launch Assisted Onboarding once per session when authenticated user has 0 active accounts
+    const activeAccountsCount = (app.accounts || []).filter(a => a.is_active).length;
+    const isRealWorkspace = app.storage && (app.storage.isSupabaseConnected() || app.storage.isOneDriveConnected());
+    let dismissed = false;
+    try { dismissed = sessionStorage.getItem('lumen_onboarding_dismissed') === '1'; } catch (_) {}
+    if (activeAccountsCount === 0 && app.canEdit() && isRealWorkspace && !dismissed && typeof OnboardingWizard !== 'undefined') {
+      try { sessionStorage.setItem('lumen_onboarding_dismissed', '1'); } catch (_) {}
+      setTimeout(() => OnboardingWizard.open(app, appInstance), 120);
+    }
   }
 }

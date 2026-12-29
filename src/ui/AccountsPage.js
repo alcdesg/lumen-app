@@ -109,6 +109,15 @@ class AccountsPage {
     const expensesHtml = renderCategoryList(expenses, 'Nenhuma categoria de despesa.');
 
     return `
+      ${canEdit ? `
+        <div class="section-card animate-fade-in" style="margin-bottom: 18px; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-left: 3px solid var(--accent-primary);">
+          <div>
+            <strong style="font-size: 13px; color: var(--text-main);">Quer configurar contas, categorias do casal e contas fixas de uma só vez?</strong>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">O assistente guiado cria apenas o que ainda não existe, sem duplicar nada.</div>
+          </div>
+          <button type="button" id="accounts-launch-onboarding-btn" class="btn btn-primary" style="padding: 8px 14px; font-size: 12px;">✨ Assistente de Configuração</button>
+        </div>
+      ` : ''}
       <div class="double-split animate-fade-in">
 
         <!-- Left Column: Accounts -->
@@ -259,6 +268,13 @@ class AccountsPage {
       const allChecked = checkboxes.every(cb => cb.checked);
       return { valid: true, emails: allChecked ? [] : checkedEmails };
     };
+
+    const btnLaunchOnboarding = document.getElementById("accounts-launch-onboarding-btn");
+    if (btnLaunchOnboarding && typeof OnboardingWizard !== "undefined") {
+      btnLaunchOnboarding.addEventListener("click", () => {
+        OnboardingWizard.open(app, appInstance);
+      });
+    }
 
     if (accForm) {
       let submitting = false;

@@ -1254,17 +1254,22 @@ class LumenApp {
   }
 
   /**
-   * Finds a likely matching planned transaction for a given CSV row (scoped to accessible accounts).
+   * Finds a likely matching planned transaction for a given CSV/OFX row (scoped to accessible accounts).
+   * Pass { ignoreCategory: true } for OFX statements that don't include a bank category.
    */
-  findMatchingPlannedTransaction(row, alreadyMatchedPlannedIds = []) {
+  findMatchingPlannedTransaction(row, alreadyMatchedPlannedIds = [], options = {}) {
     const acc = this.accounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
     if (!acc) return undefined;
 
-    const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
-    const cat =
-      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
-      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
-    if (!cat) return undefined;
+    const ignoreCategory = Boolean(options && options.ignoreCategory);
+    let cat = null;
+    if (!ignoreCategory) {
+      const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
+      cat =
+        this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
+        this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
+      if (!cat) return undefined;
+    }
 
     const rowAmount = Number(row.amount);
     const rowDateStr = row.date;
@@ -1279,9 +1284,9 @@ class LumenApp {
       if (t.status !== 'planned') return false;
       if (t.transfer_group_id) return false;
       if (t.account_id !== acc.id) return false;
-      if (t.category_id !== cat.id) return false;
+      if (!ignoreCategory && cat && t.category_id !== cat.id) return false;
       if (alreadyMatchedPlannedIds.includes(t.id)) return false;
-      if (row.member && t.member && normalizeName(row.member) !== normalizeName(t.member)) return false;
+      if (!ignoreCategory && row.member && t.member && normalizeName(row.member) !== normalizeName(t.member)) return false;
 
       if (rowMonth !== t.date.substring(0, 7)) return false;
 
@@ -1291,7 +1296,7 @@ class LumenApp {
       const tAmount = Number(t.amount || 0);
       if (Math.sign(tAmount) !== Math.sign(rowAmount)) return false;
 
-      const tolerance = Math.abs(rowAmount) * 0.20;
+      const tolerance = Math.abs(rowAmount) * (ignoreCategory ? 0.05 : 0.20);
       if (Math.abs(tAmount - rowAmount) <= tolerance) return true;
 
       // Fuzzy description match excluding generic financial stopwords
@@ -1307,15 +1312,19 @@ class LumenApp {
     });
   }
 
-  findMatchingDuplicateTransaction(row, todayStr, alreadyMatchedDuplicateIds = []) {
+  findMatchingDuplicateTransaction(row, todayStr, alreadyMatchedDuplicateIds = [], options = {}) {
     const acc = this.accounts.find(a => normalizeName(a.name) === normalizeName(row.accountName) && a.is_active);
     if (!acc) return undefined;
 
-    const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
-    const cat =
-      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
-      this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
-    if (!cat) return undefined;
+    const ignoreCategory = Boolean(options && options.ignoreCategory);
+    let cat = null;
+    if (!ignoreCategory) {
+      const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
+      cat =
+        this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.type === expectedType && c.is_active) ||
+        this.categories.find(c => normalizeName(c.name) === normalizeName(row.categoryName) && c.is_active);
+      if (!cat) return undefined;
+    }
 
     const rowAmountCents = FinancialEngine.toCents(row.amount);
     const rowDateStr = row.date;
@@ -1324,8 +1333,9 @@ class LumenApp {
 
     return this.getActiveTransactions().find(t => {
       if (t.status !== rowStatus) return false;
+      if (t.transfer_group_id) return false;
       if (t.account_id !== acc.id) return false;
-      if (t.category_id !== cat.id) return false;
+      if (!ignoreCategory && cat && t.category_id !== cat.id) return false;
       if (alreadyMatchedDuplicateIds.includes(t.id)) return false;
 
       if (rowMonth !== t.date.substring(0, 7)) return false;
@@ -1339,6 +1349,115 @@ class LumenApp {
       const tDesc = normalizeName(t.description);
       return rowDesc === tDesc || rowDesc.includes(tDesc) || tDesc.includes(rowDesc);
     });
+  }
+
+  /**
+   * Lightweight smart category suggestion for OFX statement rows:
+   * 1) Matched planned tx category
+   * 2) Existing Lumen history with similar keywords & same sign
+   * 3) Built-in PT-BR bank statement heuristics (matched against existing active categories)
+   * 4) Safe fallback ('Outros' / 'Receitas Diversas' or first active category of matching type)
+   */
+  suggestCategoryForStatementRow(row, { matchedPlanned = null } = {}) {
+    const expectedType = Number(row.amount) > 0 ? 'income' : 'expense';
+    const activeCatsOfType = this.categories.filter(c => c.is_active && c.type === expectedType);
+
+    if (matchedPlanned) {
+      const plannedCat = this.categories.find(c => c.id === matchedPlanned.category_id && c.is_active);
+      if (plannedCat && plannedCat.type === expectedType) {
+        return { categoryId: plannedCat.id, categoryName: plannedCat.name, reason: 'planned' };
+      }
+    }
+
+    const stopwords = new Set([
+      'compra', 'pagamento', 'debito', 'credito', 'pix', 'enviado', 'recebido',
+      'transferencia', 'ted', 'doc', 'conta', 'valor', 'banco', 'cartao', 'ltda', 'eireli', 'brasil'
+    ]);
+    const extractKeywords = (str) =>
+      normalizeName(str)
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 3 && !stopwords.has(w));
+
+    const rowWords = extractKeywords(row.description);
+
+    // 2) Match against existing Lumen active transactions history
+    if (rowWords.length > 0) {
+      const scoreByCatId = new Map();
+      const activeCatIdSet = new Set(activeCatsOfType.map(c => c.id));
+      for (const tx of this.getActiveTransactions()) {
+        if (tx.transfer_group_id) continue;
+        if (Math.sign(tx.amount) !== Math.sign(row.amount)) continue;
+        if (!activeCatIdSet.has(tx.category_id)) continue;
+        const catObj = activeCatsOfType.find(c => c.id === tx.category_id);
+        if (catObj && normalizeName(catObj.name) === 'ajuste de conciliacao') continue;
+        const txWords = extractKeywords(tx.description);
+        let hits = 0;
+        for (const w of rowWords) {
+          if (txWords.includes(w)) hits++;
+        }
+        if (hits > 0) {
+          scoreByCatId.set(tx.category_id, (scoreByCatId.get(tx.category_id) || 0) + hits);
+        }
+      }
+      if (scoreByCatId.size > 0) {
+        let bestId = null;
+        let bestScore = 0;
+        for (const [cid, sc] of scoreByCatId.entries()) {
+          if (sc > bestScore) { bestScore = sc; bestId = cid; }
+        }
+        const bestCat = activeCatsOfType.find(c => c.id === bestId);
+        if (bestCat) {
+          return { categoryId: bestCat.id, categoryName: bestCat.name, reason: 'history' };
+        }
+      }
+    }
+
+    // 3) Lightweight PT-BR statement heuristics mapped onto existing active categories
+    const normDesc = normalizeName(row.description);
+    const rules = expectedType === 'expense'
+      ? [
+        { terms: ['supermercado', 'mercado', 'atacad', 'carrefour', 'assai', 'hortifruti', 'padaria', 'ifood', 'restaurante'], targets: ['supermercado', 'alimentacao', 'mercado'] },
+        { terms: ['farmacia', 'drogaria', 'pague menos', 'drogasil', 'raia', 'unimed', 'clinic', 'hospital', 'laboratorio', 'exame'], targets: ['saude', 'farmacia'] },
+        { terms: ['uber', '99app', 'posto', 'combustivel', 'gasolina', 'estacionamento', 'pedagio', 'ipva'], targets: ['transporte', 'mobilidade', 'carro'] },
+        { terms: ['aluguel', 'condominio', 'iptu', 'imobiliaria'], targets: ['moradia', 'casa', 'aluguel'] },
+        { terms: ['energia', 'enel', 'equatorial', 'cpfl', 'agua', 'sabesp', 'cagece', 'internet', 'vivo', 'claro', 'tim'], targets: ['contas fixas', 'moradia', 'utilidades', 'servicos'] },
+        { terms: ['netflix', 'spotify', 'disney', 'cinema', 'ingresso', 'prime video', 'steam'], targets: ['lazer', 'assinaturas', 'entretenimento'] },
+        { terms: ['escola', 'faculdade', 'curso', 'livro', 'udemy', 'colegio'], targets: ['educacao'] },
+        { terms: ['fatura', 'nubank', 'itaucard', 'santander card', 'bradescard'], targets: ['cartao de credito', 'cartao'] }
+      ]
+      : [
+        { terms: ['salario', 'folha', 'pagamento salario', 'provento', 'remuneracao'], targets: ['salario', 'renda'] },
+        { terms: ['rendimento', 'juros', 'dividendo', 'cdb', 'tesouro', 'poupanca'], targets: ['rendimentos', 'investimentos'] }
+      ];
+
+    for (const rule of rules) {
+      if (rule.terms.some(term => normDesc.includes(term))) {
+        for (const target of rule.targets) {
+          const found = activeCatsOfType.find(c => normalizeName(c.name).includes(target));
+          if (found) {
+            return { categoryId: found.id, categoryName: found.name, reason: 'keyword' };
+          }
+        }
+      }
+    }
+
+    // 4) Fallback
+    const fallbackNames = expectedType === 'expense' ? ['outros', 'diversos'] : ['outras receitas', 'renda extra', 'receitas diversas', 'outros'];
+    for (const fb of fallbackNames) {
+      const found = activeCatsOfType.find(c => normalizeName(c.name) === fb);
+      if (found) {
+        return { categoryId: found.id, categoryName: found.name, reason: 'fallback' };
+      }
+    }
+    if (activeCatsOfType.length > 0) {
+      return { categoryId: activeCatsOfType[0].id, categoryName: activeCatsOfType[0].name, reason: 'fallback' };
+    }
+    return {
+      categoryId: null,
+      categoryName: expectedType === 'expense' ? 'Outros' : 'Receitas Diversas',
+      reason: 'fallback'
+    };
   }
 
   /**
@@ -1417,17 +1536,27 @@ class LumenApp {
       return { success: false, errors: parsed.errors };
     }
 
+    return await this.importStructuredRows(parsed.transactions, filename, todayStr, reconciliations, ignoredRowNums);
+  }
+
+  /**
+   * Unified atomic batch importer for both CSV and OFX normalized rows.
+   * Creates an auditable batch record supporting 1-click rollback.
+   */
+  async importStructuredRows(rows, filename, todayStr, reconciliations = {}, ignoredRowNums = []) {
+    this._requireEdit('importar extratos');
+
     const duplicateBatch = this.batches.find(
       b => b.filename.toLowerCase() === filename.toLowerCase() && b.status === 'active'
     );
     if (duplicateBatch) {
       return {
         success: false,
-        errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba Importar CSV.`]
+        errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba Importar Extrato.`]
       };
     }
 
-    const rowsToProcess = parsed.transactions.filter(row => !ignoredRowNums.includes(row.row));
+    const rowsToProcess = (rows || []).filter(row => !ignoredRowNums.includes(row.row));
     if (rowsToProcess.length === 0) {
       return {
         success: false,
@@ -1456,7 +1585,28 @@ class LumenApp {
         if (targetTx.transfer_group_id) {
           return {
             success: false,
-            errors: [`Linha ${row.row}: transferências entre contas não podem ser conciliadas unilateralmente via CSV.`]
+            errors: [`Linha ${row.row}: transferências entre contas não podem ser conciliadas unilateralmente via CSV/OFX.`]
+          };
+        }
+        if (!Transaction.isValidCalendarDate(row.date)) {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: data inválida "${row.date}" para conciliação.`]
+          };
+        }
+        const rowAmt = Number(row.amount);
+        if (!Number.isFinite(rowAmt) || rowAmt === 0) {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: valor inválido para conciliação.`]
+          };
+        }
+        const targetCat = this.categories.find(c => c.id === targetTx.category_id);
+        if (Math.sign(rowAmt) !== Math.sign(Number(targetTx.amount)) ||
+            (targetCat && ((targetCat.type === 'income' && rowAmt <= 0) || (targetCat.type === 'expense' && rowAmt >= 0)))) {
+          return {
+            success: false,
+            errors: [`Linha ${row.row}: o sinal do valor (${rowAmt}) não é compatível com a transação planejada "${targetTx.description}".`]
           };
         }
         usedReconcileTargets.add(targetId);
@@ -2940,6 +3090,144 @@ class LumenApp {
       batches: mergedBatches.length,
       scenarios: mergedScenarios.length,
       scenario_items: mergedScenarioItems.length
+    };
+  }
+
+  // --- Assisted Onboarding Setup (Idempotent Web + Parity with MCP) ---
+
+  static get DEFAULT_ONBOARDING_CATEGORIES() {
+    return [
+      { name: 'Salário', type: 'income' },
+      { name: 'Renda Extra', type: 'income' },
+      { name: 'Rendimentos', type: 'income' },
+      { name: 'Moradia', type: 'expense' },
+      { name: 'Supermercado', type: 'expense' },
+      { name: 'Cartão de Crédito', type: 'expense' },
+      { name: 'Contas Fixas', type: 'expense' },
+      { name: 'Transporte', type: 'expense' },
+      { name: 'Saúde', type: 'expense' },
+      { name: 'Lazer', type: 'expense' },
+      { name: 'Educação', type: 'expense' },
+      { name: 'Outros', type: 'expense' }
+    ];
+  }
+
+  /**
+   * Idempotently applies assisted onboarding setup (accounts, categories, optional initial recurring items)
+   * in a single atomic save(). Never duplicates already-existing active accounts or categories.
+   */
+  async applyOnboardingSetup({ accounts = [], categories = [], recurringItems = [] } = {}) {
+    this._requireEdit('executar o assistente de configuração');
+    const todayStr = FinancialEngine.formatDate(new Date());
+    const currentMonthKey = todayStr.substring(0, 7);
+
+    const createdAccounts = [];
+    const skippedAccounts = [];
+    const createdCategories = [];
+    const skippedCategories = [];
+    const createdTransactions = [];
+
+    // 1. Accounts (idempotent by normalized active name)
+    for (const rawAcc of (accounts || [])) {
+      const cleanName = String(rawAcc && rawAcc.name ? rawAcc.name : '').trim();
+      if (!cleanName) continue;
+      const norm = normalizeName(cleanName);
+      const existing = this.accounts.find(a => a.is_active && normalizeName(a.name) === norm);
+      if (existing) {
+        skippedAccounts.push(existing.name);
+        continue;
+      }
+      const hiddenDup = (this.allAccounts || []).find(a => a.is_active && normalizeName(a.name) === norm);
+      if (hiddenDup && !this.isAdmin()) {
+        skippedAccounts.push(cleanName);
+        continue;
+      }
+      const initBal = Number(rawAcc.initial_balance || 0);
+      const acc = this.addAccount({
+        name: cleanName,
+        initial_balance: Number.isFinite(initBal) ? initBal : 0
+      });
+      createdAccounts.push(acc);
+    }
+
+    // 2. Categories (idempotent by normalized active name + type)
+    for (const rawCat of (categories || [])) {
+      const cleanName = String(rawCat && rawCat.name ? rawCat.name : '').trim();
+      const catType = rawCat && rawCat.type === 'income' ? 'income' : 'expense';
+      if (!cleanName) continue;
+      const norm = normalizeName(cleanName);
+      const existing = this.categories.find(
+        c => c.is_active && c.type === catType && normalizeName(c.name) === norm
+      );
+      if (existing) {
+        skippedCategories.push(`${existing.name} (${existing.type})`);
+        continue;
+      }
+      const cat = this.addCategory({ name: cleanName, type: catType });
+      createdCategories.push(cat);
+    }
+
+    // 3. Optional initial recurring items (1..12 months)
+    for (const rec of (recurringItems || [])) {
+      const desc = String(rec && rec.description ? rec.description : '').trim();
+      const absAmt = Math.abs(Number(rec && rec.amount ? rec.amount : 0));
+      if (!desc || !Number.isFinite(absAmt) || absAmt <= 0) continue;
+
+      const recType = rec.type === 'income' ? 'income' : 'expense';
+      const acc = this.accounts.find(
+        a => a.is_active && (
+          (rec.account_id && a.id === rec.account_id) ||
+          (rec.account_name && normalizeName(a.name) === normalizeName(rec.account_name))
+        )
+      ) || this.accounts.find(a => a.is_active);
+      if (!acc) continue;
+
+      let cat = this.categories.find(
+        c => c.is_active && c.type === recType && (
+          (rec.category_id && c.id === rec.category_id) ||
+          (rec.category_name && normalizeName(c.name) === normalizeName(rec.category_name))
+        )
+      ) || this.categories.find(c => c.is_active && c.type === recType);
+      if (!cat) {
+        cat = this.addCategory({ name: recType === 'income' ? 'Salário' : 'Contas Fixas', type: recType });
+        createdCategories.push(cat);
+      }
+
+      const monthsCount = Math.max(1, Math.min(12, Math.trunc(Number(rec.months) || 3)));
+      const dueDay = Math.max(1, Math.min(31, Math.trunc(Number(rec.due_day) || 5)));
+      const startMonth = (rec.start_month && /^\d{4}-\d{2}$/.test(rec.start_month))
+        ? rec.start_month
+        : currentMonthKey;
+      const member = Transaction.normalizeMember(rec.member || 'Casal');
+      const signedAmount = recType === 'income' ? absAmt : -absAmt;
+
+      for (let i = 0; i < monthsCount; i++) {
+        const { year, month } = LumenApp.addMonthsToKey(startMonth, i);
+        const txDate = LumenApp.buildClampedDate(year, month, dueDay);
+        const txStatus = txDate <= todayStr ? 'confirmed' : 'planned';
+        const tx = this.addTransaction({
+          account_id: acc.id,
+          category_id: cat.id,
+          description: desc,
+          amount: signedAmount,
+          date: txDate,
+          status: txStatus,
+          member
+        });
+        createdTransactions.push(tx);
+      }
+    }
+
+    if (createdAccounts.length > 0 || createdCategories.length > 0 || createdTransactions.length > 0) {
+      await this.save();
+    }
+
+    return {
+      createdAccounts,
+      skippedAccounts,
+      createdCategories,
+      skippedCategories,
+      createdTransactions
     };
   }
 }

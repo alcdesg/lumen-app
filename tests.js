@@ -1006,6 +1006,250 @@ test("Bloco 1 - Backup Completo JSON (format_version 2), CSV Excel e Restauraç�
   expect(daily2["2026-07-20"].balance).toBe(daily1["2026-07-20"].balance);
 });
 
+// 10. Bloco 2: OFX Parser, Sugestão de Categorias, Onboarding Idempotente & Importação/Rollback OFX
+test("Bloco 2 - OfxParser analisa OFX 1.x SGML, OFX 2.x XML, Windows-1252, LEDGERBAL e FITID duplicado", () => {
+  // OFX 1.x SGML (unclosed tags, typical Itaú/BB/Bradesco format) + duplicate FITID + LEDGERBAL
+  const sgmlOfx = [
+    "OFXHEADER:100",
+    "<OFX>",
+    "<BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+    "<CURDEF>BRL",
+    "<BANKACCTFROM><BANKID>341<ACCTID>12345-6<ACCTTYPE>CHECKING</BANKACCTFROM>",
+    "<BANKTRANLIST>",
+    "<STMTTRN>",
+    "<TRNTYPE>DEBIT",
+    "<DTPOSTED>20260710120000[-3:BRT]",
+    "<TRNAMT>-189.45",
+    "<FITID>FIT-001",
+    "<MEMO>SUPERMERCADO ASSAI &amp; CIA",
+    "</STMTTRN>",
+    "<STMTTRN>",
+    "<TRNTYPE>DEBIT",
+    "<DTPOSTED>20260710120000[-3:BRT]",
+    "<TRNAMT>-189.45",
+    "<FITID>FIT-001",
+    "<MEMO>SUPERMERCADO ASSAI &amp; CIA",
+    "</STMTTRN>",
+    "<STMTTRN>",
+    "<TRNTYPE>CREDIT",
+    "<DTPOSTED>20260705",
+    "<TRNAMT>5500,00",
+    "<FITID>FIT-002",
+    "<NAME>SALARIO",
+    "<MEMO>FOLHA PAGAMENTO",
+    "</STMTTRN>",
+    "</BANKTRANLIST>",
+    "<LEDGERBAL><BALAMT>4321.55<DTASOF>20260715</LEDGERBAL>",
+    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>"
+  ].join("\n");
+
+  const parsed1 = OfxParser.parse(sgmlOfx, { accountName: "Itaú", member: "Casal" });
+  expect(parsed1.errors.length).toBe(0);
+  expect(parsed1.transactions.length).toBe(3);
+  expect(parsed1.transactions[0].date).toBe("2026-07-10");
+  expect(parsed1.transactions[0].amount).toBe(-189.45);
+  expect(parsed1.transactions[0].description).toBe("SUPERMERCADO ASSAI & CIA");
+  expect(parsed1.transactions[0].isIntraFileDuplicate).toBe(false);
+  expect(parsed1.transactions[1].isIntraFileDuplicate).toBe(true);
+  expect(parsed1.transactions[2].amount).toBe(5500);
+  expect(parsed1.transactions[2].description).toBe("SALARIO — FOLHA PAGAMENTO");
+  expect(parsed1.meta.bankId).toBe("341");
+  expect(parsed1.meta.ledgerBalance).toBe(4321.55);
+  expect(parsed1.meta.ledgerDate).toBe("2026-07-15");
+
+  // OFX 2.x XML (Nubank/Inter style)
+  const xmlOfx = `<?xml version="1.0" encoding="UTF-8"?>
+    <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+      <STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260712</DTPOSTED><TRNAMT>-42.90</TRNAMT><FITID>NUB-1</FITID><MEMO>UBER TRIP</MEMO></STMTTRN>
+    </BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+  const parsed2 = OfxParser.parse(xmlOfx, { accountName: "Nubank" });
+  expect(parsed2.errors.length).toBe(0);
+  expect(parsed2.transactions.length).toBe(1);
+  expect(parsed2.transactions[0].date).toBe("2026-07-12");
+  expect(parsed2.transactions[0].amount).toBe(-42.9);
+
+  // Windows-1252 decoding fallback ("Farmácia" -> 0x46 0x61 0x72 0x6D 0xE1 0x63 0x69 0x61)
+  const win1252Bytes = new Uint8Array([0x46, 0x61, 0x72, 0x6D, 0xE1, 0x63, 0x69, 0x61]);
+  const decoded = OfxParser.decodeBuffer(win1252Bytes.buffer);
+  expect(decoded).toBe("Farmácia");
+});
+
+test("Bloco 2 - Sugestão inteligente de categoria (Planejado -> Histórico -> Dicionário PT-BR -> Fallback)", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: "Conta Principal", initial_balance: 1000 });
+  const catMarket = app.addCategory({ name: "Supermercado", type: "expense" });
+  const catHealth = app.addCategory({ name: "Saúde", type: "expense" });
+  const catPet = app.addCategory({ name: "Pets", type: "expense" });
+  const catOther = app.addCategory({ name: "Outros", type: "expense" });
+  const catSalary = app.addCategory({ name: "Salário", type: "income" });
+
+  // Historical transaction to train history matching
+  app.addTransaction({
+    account_id: acc.id,
+    category_id: catPet.id,
+    description: "Cobasi Ração Golden",
+    amount: -180,
+    date: "2026-06-10",
+    status: "confirmed"
+  });
+  // Planned tx for tier-1 matching
+  const plannedMarket = app.addTransaction({
+    account_id: acc.id,
+    category_id: catMarket.id,
+    description: "Compras do Mês",
+    amount: -650,
+    date: "2026-07-10",
+    status: "planned"
+  });
+  await app.save();
+
+  // Tier 1: Matched planned tx wins
+  const s1 = app.suggestCategoryForStatementRow(
+    { description: "PAGAMENTO GENERICO", amount: -650 },
+    { matchedPlanned: plannedMarket }
+  );
+  expect(s1.categoryId).toBe(catMarket.id);
+  expect(s1.reason).toBe("planned");
+
+  // Tier 2: Lumen history keywords ("Cobasi")
+  const s2 = app.suggestCategoryForStatementRow({ description: "COMPRA DEB COBASI LOJA 04", amount: -145 });
+  expect(s2.categoryId).toBe(catPet.id);
+  expect(s2.reason).toBe("history");
+
+  // Tier 3: PT-BR bank keywords ("Pague Menos" -> Saúde, "Salário" -> Salário)
+  const s3 = app.suggestCategoryForStatementRow({ description: "FARMACIA PAGUE MENOS", amount: -68.5 });
+  expect(s3.categoryId).toBe(catHealth.id);
+  expect(s3.reason).toBe("keyword");
+
+  const s4 = app.suggestCategoryForStatementRow({ description: "CREDITO FOLHA SALARIO", amount: 7200 });
+  expect(s4.categoryId).toBe(catSalary.id);
+  expect(s4.reason).toBe("keyword");
+
+  // Tier 4: Fallback -> Outros
+  const s5 = app.suggestCategoryForStatementRow({ description: "XYZ DESCONHECIDO 998", amount: -33 });
+  expect(s5.categoryId).toBe(catOther.id);
+  expect(s5.reason).toBe("fallback");
+});
+
+test("Bloco 2 - Onboarding Assistido idempotente (não duplica contas/categorias e gera recorrentes)", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  // Pre-existing account and category should be skipped cleanly
+  app.addAccount({ name: "Conta Corrente", initial_balance: 500 });
+  app.addCategory({ name: "Moradia", type: "expense" });
+  await app.save();
+
+  const res1 = await app.applyOnboardingSetup({
+    accounts: [
+      { name: "conta corrente", initial_balance: 9999 }, // duplicate (case-insensitive) -> skipped!
+      { name: "Reserva", initial_balance: 2000 }
+    ],
+    categories: [
+      { name: "Moradia", type: "expense" }, // duplicate -> skipped!
+      { name: "Salário", type: "income" },
+      { name: "Supermercado", type: "expense" }
+    ],
+    recurringItems: [
+      {
+        description: "Aluguel",
+        amount: 2500,
+        type: "expense",
+        category_name: "Moradia",
+        account_name: "Conta Corrente",
+        due_day: 10,
+        months: 3,
+        start_month: "2026-08",
+        member: "Casal"
+      }
+    ]
+  });
+
+  expect(res1.createdAccounts.length).toBe(1);
+  expect(res1.skippedAccounts.length).toBe(1);
+  expect(res1.createdCategories.length).toBe(2);
+  expect(res1.skippedCategories.length).toBe(1);
+  expect(res1.createdTransactions.length).toBe(3);
+  expect(app.accounts.filter(a => a.is_active).length).toBe(2);
+  // Original Conta Corrente balance untouched
+  expect(app.accounts.find(a => a.name === "Conta Corrente").initial_balance).toBe(500);
+
+  // Re-running onboarding with the same accounts/categories creates zero duplicates
+  const res2 = await app.applyOnboardingSetup({
+    accounts: [{ name: "Reserva", initial_balance: 0 }],
+    categories: [{ name: "Salário", type: "income" }],
+    recurringItems: []
+  });
+  expect(res2.createdAccounts.length).toBe(0);
+  expect(res2.skippedAccounts.length).toBe(1);
+  expect(res2.createdCategories.length).toBe(0);
+  expect(res2.skippedCategories.length).toBe(1);
+});
+
+test("Bloco 2 - Importação OFX unificada com conciliação de planejado e Rollback completo de lote", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  const acc = app.addAccount({ name: "Nubank", initial_balance: 1000 });
+  const catCard = app.addCategory({ name: "Cartão de Crédito", type: "expense" });
+  const catTrans = app.addCategory({ name: "Transporte", type: "expense" });
+
+  // Planned tx to be reconciled by OFX row 1
+  const planned = app.addTransaction({
+    account_id: acc.id,
+    category_id: catCard.id,
+    description: "Fatura Nubank",
+    amount: -1200,
+    date: "2026-07-10",
+    status: "planned"
+  });
+  await app.save();
+
+  const ofxSample = `<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>
+    <STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260710</DTPOSTED><TRNAMT>-1210.00</TRNAMT><FITID>F1</FITID><MEMO>PAGAMENTO FATURA NUBANK</MEMO></STMTTRN>
+    <STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260712</DTPOSTED><TRNAMT>-35.00</TRNAMT><FITID>F2</FITID><MEMO>UBER TRIP</MEMO></STMTTRN>
+  </BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+
+  const parsed = OfxParser.parse(ofxSample, { accountName: "Nubank", member: "Casal" });
+  expect(parsed.transactions.length).toBe(2);
+
+  // Match planned without requiring pre-existing category on OFX row
+  const match = app.findMatchingPlannedTransaction(parsed.transactions[0], [], { ignoreCategory: true });
+  expect(match && match.id).toBe(planned.id);
+
+  // Apply suggested categories before committing
+  parsed.transactions[0].categoryName = app.suggestCategoryForStatementRow(parsed.transactions[0], { matchedPlanned: match }).categoryName;
+  parsed.transactions[1].categoryName = app.suggestCategoryForStatementRow(parsed.transactions[1]).categoryName;
+  expect(parsed.transactions[1].categoryName).toBe("Transporte");
+
+  const impRes = await app.importStructuredRows(
+    parsed.transactions,
+    "nubank-jul-2026.ofx",
+    "2026-07-15",
+    { [parsed.transactions[0].row]: planned.id },
+    []
+  );
+  expect(impRes.success).toBe(true);
+  expect(Boolean(impRes.batchId)).toBe(true);
+
+  // Planned tx was reconciled to v2 confirmed (-1210), and Uber tx created as v1 confirmed (-35)
+  const reconciled = app.getActiveTransaction(planned.id);
+  expect(reconciled.status).toBe("confirmed");
+  expect(reconciled.amount).toBe(-1210);
+  expect(reconciled.version).toBe(2);
+  expect(app.getActiveTransactions().length).toBe(2);
+
+  // Rollback the OFX batch -> planned restored to v3 planned (-1200), Uber soft-deleted
+  await app.rollbackImportBatch(impRes.batchId);
+  const restoredPlanned = app.getActiveTransaction(planned.id);
+  expect(restoredPlanned.status).toBe("planned");
+  expect(restoredPlanned.amount).toBe(-1200);
+  expect(restoredPlanned.version).toBe(3);
+  expect(app.getActiveTransactions().length).toBe(1);
+});
+
 
 // --- Execution Logic (properly awaits async tests & fails on 0 assertions) ---
 async function runTests() {

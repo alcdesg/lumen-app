@@ -16,7 +16,7 @@ class HelpPage {
         <div class="section-card" style="border-left: 4px solid var(--accent-primary);">
           <h3 style="margin-bottom: 12px;">🚀 Primeiros Passos (Começando do Zero)</h3>
           <ol style="padding-left: 20px; font-size: 13px; color: var(--text-secondary); line-height: 1.75; display: flex; flex-direction: column; gap: 6px;">
-            <li><strong>Cadastre suas Contas e Categorias:</strong> acesse <a href="#accounts" style="color: var(--accent-secondary); font-weight: 600;">Contas & Categorias</a>, informe o saldo inicial real de cada conta bancária e crie suas categorias (como <em>Cartão de Crédito</em>, <em>Supermercado</em>, <em>Moradia</em> e <em>Salário</em>).</li>
+            <li><strong>Use o Assistente de Configuração (ou cadastre manualmente):</strong> ao começar sem contas, o <strong>Assistente de 3 passos</strong> abre automaticamente (ou clique em <strong>✨ Assistente de Configuração</strong> em <a href="#accounts" style="color: var(--accent-secondary); font-weight: 600;">Contas & Categorias</a>) para criar contas, categorias do casal e recorrentes iniciais sem duplicar nada.</li>
             <li><strong>Lance suas receitas e despesas previstas:</strong> clique em <strong>Nova Movimentação</strong> (topo direito) ou use <a href="#recurring" style="color: var(--accent-secondary); font-weight: 600;">Faturas & Recorrentes</a> para montar seus meses futuros rapidamente.</li>
             <li><strong>Acompanhe sua Margem de Decisão:</strong> volte ao <a href="#panel" style="color: var(--accent-secondary); font-weight: 600;">Painel Lumen</a> para ver o menor saldo projetado nos próximos 30 dias — sua folga real para gastar ou investir hoje sem comprometer contas futuras.</li>
             <li><strong>Conecte o Meta Muse IA (Opcional):</strong> gere sua chave pessoal em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações → Integração Meta Muse IA</a> para lançar gastos, parcelar compras e conciliar saldos direto pelo WhatsApp ou app do Muse.</li>
@@ -74,7 +74,7 @@ class HelpPage {
             <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
               <li>Gere uma chave pessoal (armazenada apenas como hash SHA-256), copie a URL MCP e o prompt pronto.</li>
               <li>Cole a chave somente no <em>Secure Credentials Store</em> do Muse — a conexão fica salva na nuvem da Meta para todos os seus dispositivos.</li>
-              <li>Envie fotos de recibos/extratos ou áudios com vários gastos: o Muse valida tudo em lote com prévia e proteção contra duplicação antes de gravar.</li>
+              <li>Envie fotos de recibos/extratos, arquivos <strong>CSV/OFX</strong> ou áudios com vários gastos: o Muse valida em lote com prévia, sugestão de categorias e rollback de lote antes de gravar — e também monta o ambiente do zero via <code>setup_initial_workspace</code>.</li>
               <li>Peça relatórios históricos comparativos (3/6/12 meses), transferências entre contas e exportação em CSV/JSON direto na conversa — sempre respeitando seu perfil e privacidade, com selo <strong>✨ via Muse</strong> na Auditoria.</li>
             </ul>
           </div>
@@ -91,12 +91,12 @@ class HelpPage {
             </ul>
           </div>
 
-          <!-- Tarefas, CSV & Auditoria -->
+          <!-- Tarefas, Extratos CSV/OFX & Auditoria -->
           <div class="section-card">
-            <h3 style="margin-bottom: 10px;">🛡️ Tarefas, Importação CSV & Auditoria</h3>
+            <h3 style="margin-bottom: 10px;">🛡️ Tarefas, Extratos (CSV/OFX) & Auditoria</h3>
             <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
               <li><strong>Tarefas:</strong> confirme lançamentos vencidos ajustando o valor final, ou adie em 7 dias a partir de hoje.</li>
-              <li><strong>Importar CSV & Exportação/Backup:</strong> suba planilhas do Excel com detecção de duplicatas e <strong>Reversão (Rollback)</strong>, ou baixe seu <strong>Backup Completo (.json restaurável com 1 clique)</strong> e planilha <strong>.csv</strong> em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações</a>.</li>
+              <li><strong>Importar Extrato (CSV/OFX) & Backup:</strong> suba extratos bancários <strong>.ofx / .qfx</strong> (Itaú, Nubank, Bradesco, BB, Inter, Santander) ou planilhas <strong>.csv</strong> (com modelo pronto para Excel), revise categorias sugeridas automaticamente, concilie planejados e use <strong>Reverter Lote (Rollback)</strong> em 1 clique. Baixe seu <strong>Backup Completo (.json)</strong> em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações</a>.</li>
               <li><strong>Auditoria & Lixeira:</strong> nenhuma edição ou exclusão apaga histórico — tudo gera versão <code>v1 → v2</code> auditável e restaurável na Lixeira de Transações.</li>
             </ul>
           </div>
@@ -112,7 +112,7 @@ class HelpPage {
             </div>
             <div style="background: var(--bg-sidebar); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color);">
               <strong style="color: var(--color-warning);">Editor</strong>
-              <p style="margin-top: 4px;">Pode criar, editar, confirmar, conciliar, parcelar, importar CSV e gerenciar suas próprias chaves do Meta Muse nas contas autorizadas.</p>
+              <p style="margin-top: 4px;">Pode criar, editar, confirmar, conciliar, parcelar, importar extratos (CSV/OFX) e gerenciar suas próprias chaves do Meta Muse nas contas autorizadas.</p>
             </div>
             <div style="background: var(--bg-sidebar); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color);">
               <strong style="color: var(--text-main);">Leitor (Viewer)</strong>

@@ -20,6 +20,12 @@ import { z } from "zod";
 
 import { type ActorContext, authenticateRequest, DomainError } from "./auth.ts";
 import {
+  importTransactionsOp,
+  listImportBatchesOp,
+  rollbackImportBatchOp,
+  setupInitialWorkspaceOp,
+} from "./block2.ts";
+import {
   assertValidISODate,
   buildRecurringSeries,
   computeFinancialSummary,
@@ -212,13 +218,14 @@ const idempotencyKeySchema = z
 const LUMEN_MCP_INSTRUCTIONS = [
   "Você está conectado ao Lumen — Controlador Financeiro Pessoal (fluxo de caixa diário + horizonte de 30 dias).",
   "REGRAS DE OURO PARA ORGANIZAR OS DADOS:",
+  "0. Primeiro uso / conta vazia: se whoami indicar 0 contas ativas, ofereça montar o ambiente em segundos usando setup_initial_workspace (primeiro com dry_run: true para o usuário confirmar contas, categorias sugeridas e recorrentes).",
   "1. Antes de criar contas/categorias ou lançar, consulte list_accounts_and_categories para reutilizar os nomes já cadastrados sem duplicar.",
   "2. Movimentações entre contas próprias (ex.: Conta Corrente → Reserva, Banco A → Banco B): use SEMPRE create_transfer (nunca lance despesa + receita separadas), para não distorcer receitas/despesas.",
-  "3. Vários lançamentos de uma vez, foto de nota fiscal/extrato ou áudio com múltiplos gastos: extraia os itens, chame create_transactions_batch com dry_run: true, apresente o resumo (incluindo alertas de duplicados) e só grave com dry_run: false + idempotency_key após confirmação explícita do usuário.",
+  "3. Vários lançamentos de uma vez, foto de nota fiscal/extrato ou áudio com múltiplos gastos: extraia os itens, chame create_transactions_batch (até 50 itens) OU import_transactions (até 500 linhas / CSV / extrato OFX, com conciliação automática de planejados e rollback em lote) com dry_run: true, apresente o resumo e só grave com dry_run: false + idempotency_key após confirmação explícita do usuário.",
   "4. Cartões de crédito e contas fixas funcionam como séries recorrentes mensais agrupadas por (descrição, responsável, categoria, conta, tipo). Sempre chame list_recurring_series primeiro para obter o series_key exato.",
   "5. Compras parceladas (Nx): use plan_or_apply_installments primeiro com dry_run: true, mostre o resumo mês a mês ao usuário e só chame com dry_run: false após confirmação.",
   "6. Conciliação bancária: sempre chame reconcile_account_balance com dry_run: true primeiro. Se houver pendências vencidas (overdue_planned_items), avise o usuário antes de aplicar o Ajuste de Conciliação (dry_run: false).",
-  "7. Proteção de histórico e retries: nunca passe allow_confirmed: true sem confirmação explícita; sempre confirme antes de chamar soft_delete_transaction; envie idempotency_key nas escritas para evitar duplicação em retries.",
+  "7. Proteção de histórico e retries: nunca passe allow_confirmed: true sem confirmação explícita; sempre confirme antes de chamar soft_delete_transaction ou rollback_import_batch; envie idempotency_key nas escritas para evitar duplicação em retries.",
   "8. Análises históricas, comparativos mensais e totais de período longo: use get_period_report (que agrega tudo em centavos exatos sem limite de 100 linhas). Para listar itens individuais além de 100, use search_transactions com cursor.",
   "9. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
 ].join("\n");
@@ -228,9 +235,20 @@ const LUMEN_PLAYBOOK_GUIDE = {
     decision_margin: "Menor saldo consolidado projetado nos próximos 30 dias. Se positivo, é a folga segura para gastar/poupar hoje; se negativo, indica estouro futuro.",
     status_rules: "Use 'planned' para previsões futuras (salários, faturas, boletos) e 'confirmed' quando efetivado no banco. Lançamentos novos <= hoje nascem 'confirmed'; futuros nascem 'planned'.",
     transfers_rule: "Use create_transfer para transferir entre contas próprias. As duas pernas ficam vinculadas por transfer_group_id: atualizam saldos individuais, anulam-se no consolidado e ficam fora dos gráficos de receitas e despesas.",
-    append_only_audit: "Nenhuma edição ou exclusão apaga histórico: tudo cria versão N+1 auditável e restaurável via restore_transaction.",
+    append_only_audit: "Nenhuma edição ou exclusão apaga histórico: tudo cria versão N+1 auditável e restaurável via restore_transaction ou rollback_import_batch.",
   },
   workflows: {
+    assisted_onboarding: [
+      "Quando whoami retornar accessible_active_accounts === 0 (ou quando o usuário pedir para configurar do zero), pergunte quais contas e saldos iniciais deseja cadastrar e se quer o pacote padrão de categorias do casal.",
+      "Chame setup_initial_workspace(..., dry_run: true) para mostrar exatamente o que será criado sem duplicar nada.",
+      "Após aprovação do usuário, chame setup_initial_workspace(..., dry_run: false, idempotency_key: '<chave-unica>').",
+    ],
+    statement_import_and_rollback: [
+      "Para importar extratos bancários (OFX, CSV ou lista de até 500 linhas), chame import_transactions(..., dry_run: true) primeiro.",
+      "A prévia mostra separadamente lançamentos novos, planejados conciliados automaticamente, duplicados ignorados, categorias sugeridas e eventuais linhas rejeitadas com motivo claro.",
+      "Após confirmação, chame import_transactions(..., dry_run: false, idempotency_key: '<chave-unica>') para gravar tudo atomicamente com um batch_id auditável.",
+      "Para consultar lotes importados use list_import_batches; se algo precisar ser desfeito, confirme com o usuário e chame rollback_import_batch(batch_id).",
+    ],
     receipt_photo_and_voice_batch: [
       "Quando o usuário enviar foto de recibo/cupom/extrato ou áudio descrevendo vários gastos, extraia data, descrição, valor, conta e categoria de cada item.",
       "Consulte list_accounts_and_categories para mapear para as contas e categorias existentes.",
@@ -292,7 +310,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
   const server = new McpServer(
     {
       name: "lumen-financial-controller",
-      version: "1.4.0",
+      version: "1.5.0",
     },
     {
       instructions: LUMEN_MCP_INSTRUCTIONS,
@@ -1522,6 +1540,213 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
     async (args) => {
       try {
         return okResult(await promoteScenarioItemsOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // 7. Block 2 — Assisted Onboarding, Statement Import & Batch Rollback (4 tools)
+  // --------------------------------------------------------------------------
+  server.registerTool(
+    "setup_initial_workspace",
+    {
+      title: "Assistente de configuração inicial (idempotente)",
+      description:
+        "Monta contas iniciais, pacote sugerido de categorias do casal e lançamentos recorrentes iniciais (até 12 meses cada) de forma idempotente sem duplicar entidades já existentes. Usa dry_run: true por padrão para prévia segura antes de gravar.",
+      inputSchema: z.object({
+        accounts: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(120).describe("Nome da conta (ex.: 'Conta Corrente', 'Reserva')."),
+              initial_balance: z.number().optional().describe("Saldo inicial em reais. Padrão: 0."),
+            }),
+          )
+          .max(20)
+          .optional()
+          .describe("Contas a criar (contas já existentes são puladas sem erro)."),
+        use_default_categories: z
+          .boolean()
+          .optional()
+          .describe("Se true, inclui o pacote padrão de 12 categorias do casal (Salário, Moradia, Supermercado, Cartão de Crédito, etc.) pulando as já existentes."),
+        categories: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(120),
+              type: categoryTypeSchema,
+            }),
+          )
+          .max(40)
+          .optional()
+          .describe("Categorias personalizadas adicionais."),
+        recurring_items: z
+          .array(
+            z.object({
+              description: z.string().min(1).max(200),
+              amount: z.number().positive("Informe valor positivo (> 0)."),
+              type: categoryTypeSchema.optional().describe("'income' ou 'expense' (padrão: 'expense')."),
+              category_name: z.string().max(120).optional(),
+              account_name: z.string().max(120).optional(),
+              due_day: z.number().int().min(1).max(31).optional().describe("Dia de vencimento (1..31). Padrão: 5."),
+              months: z.number().int().min(1).max(12).optional().describe("Quantos meses gerar (1..12). Padrão: 3."),
+              start_month: monthSchema.optional().describe("Mês inicial 'AAAA-MM'. Padrão: mês atual."),
+              member: memberSchema.optional().describe("Responsável. Padrão: 'Casal'."),
+            }),
+          )
+          .max(20)
+          .optional()
+          .describe("Opcional: receitas/despesas recorrentes ou faturas iniciais."),
+        dry_run: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true (mostra o que será criado vs pulado). Envie false após confirmação."),
+        idempotency_key: idempotencyKeySchema.optional(),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        const { idempotency_key, ...payload } = args;
+        if (payload.dry_run !== false) {
+          return okResult(await setupInitialWorkspaceOp(supabase, actor, payload));
+        }
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "setup_initial_workspace",
+            idempotency_key,
+            payload,
+            () => setupInitialWorkspaceOp(supabase, actor, payload),
+          ),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "import_transactions",
+    {
+      title: "Importar extrato em lote (JSON, CSV ou OFX + prévia)",
+      description:
+        "Importa até 500 lançamentos de um extrato (format='rows', 'csv' ou 'ofx') com sugestão inteligente de categorias, conciliação automática de planejados, filtro de duplicados, linhas rejeitadas detalhadas sem derrubar o lote inteiro e registro de batch_id auditável para rollback em 1 passo. Usa dry_run: true por padrão.",
+      inputSchema: z.object({
+        filename: z.string().min(1).max(180).describe("Nome identificador único do arquivo/lote (ex.: 'extrato-itau-2026-04.ofx')."),
+        format: z.enum(["rows", "csv", "ofx"]).describe("Formato da entrada: 'rows' (lista JSON), 'csv' (texto CSV) ou 'ofx' (texto OFX/QFX)."),
+        rows: z
+          .array(
+            z.object({
+              row: z.number().int().min(1).optional(),
+              date: z.string().min(8).max(20).describe("Data AAAA-MM-DD ou DD/MM/AAAA."),
+              description: z.string().min(1).max(200),
+              amount: z.number().describe("Valor com sinal (+ receita / - despesa)."),
+              category_id: z.string().optional(),
+              category_name: z.string().optional(),
+              account_id: z.string().optional(),
+              account_name: z.string().optional(),
+              member: memberSchema.optional(),
+            }),
+          )
+          .max(500)
+          .optional()
+          .describe("Obrigatório quando format='rows' (até 500 linhas)."),
+        raw_content: z
+          .string()
+          .max(450_000)
+          .optional()
+          .describe("Obrigatório quando format='csv' ou 'ofx': conteúdo textual do extrato."),
+        default_account_id: z.string().optional().describe("Conta padrão (obrigatória para OFX ou linhas sem conta)."),
+        default_account_name: z.string().optional().describe("Nome da conta padrão."),
+        default_member: memberSchema.optional().describe("Responsável padrão. Padrão: 'Casal'."),
+        reconcile_planned: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true. Concilia automaticamente lançamentos 'planned' compatíveis na mesma conta/mês."),
+        skip_duplicates: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true. Ignora duplicados já lançados no Lumen ou FITIDs repetidos no mesmo OFX."),
+        allow_create_missing: z
+          .boolean()
+          .optional()
+          .describe("Padrão: false. Se true, cria automaticamente contas/categorias ausentes ao gravar."),
+        dry_run: z
+          .boolean()
+          .optional()
+          .describe("Padrão: true (prévia completa sem gravar). Envie false após confirmação do usuário."),
+        idempotency_key: idempotencyKeySchema.optional(),
+      }),
+      annotations: WRITE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        const { idempotency_key, ...payload } = args;
+        if (payload.dry_run !== false) {
+          return okResult(await importTransactionsOp(supabase, actor, payload));
+        }
+        return okResult(
+          await withIdempotency(
+            supabase,
+            actor,
+            "import_transactions",
+            idempotency_key,
+            payload,
+            () => importTransactionsOp(supabase, actor, payload),
+          ),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_import_batches",
+    {
+      title: "Listar lotes de importação (CSV/OFX)",
+      description:
+        "Lista os lotes de importação registrados no Lumen (ativos e revertidos) acessíveis ao usuário, com batch_id, arquivo, data, contagem de lançamentos e indicação se podem ser revertidos.",
+      inputSchema: z.object({
+        status: z
+          .enum(["all", "active", "rolled_back"])
+          .optional()
+          .describe("Filtro de status: 'all' (padrão), 'active' ou 'rolled_back'."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Máximo de lotes retornados (1 a 50). Padrão: 20."),
+      }),
+      annotations: READ_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await listImportBatchesOp(supabase, actor, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "rollback_import_batch",
+    {
+      title: "Reverter lote de importação (ACID)",
+      description:
+        "Desfaz atomicamente um lote importado (CSV/OFX/MCP): restaura transações planejadas que foram conciliadas pelo lote e move lançamentos novos do lote para a Lixeira (append-only). Sempre peça confirmação explícita antes de executar.",
+      inputSchema: z.object({
+        batch_id: z.string().min(1).describe("ID do lote (consulte via list_import_batches)."),
+      }),
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
+    async (args) => {
+      try {
+        return okResult(await rollbackImportBatchOp(supabase, actor, args));
       } catch (err) {
         return errorResult(err);
       }
