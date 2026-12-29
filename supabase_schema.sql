@@ -21,7 +21,7 @@ create table if not exists public.accounts (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- 1.2 Categories Table
@@ -31,7 +31,7 @@ create table if not exists public.categories (
     type text not null check (type in ('income', 'expense')),
     is_active boolean not null default true,
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- 1.3 Batches Table
@@ -42,7 +42,7 @@ create table if not exists public.batches (
     status text not null,
     transaction_ids text[] not null default '{}',
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- 1.4 Transactions Table (Append-Only Versioned Ledger)
@@ -64,7 +64,7 @@ create table if not exists public.transactions (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+    user_id uuid default auth.uid() references auth.users(id) on delete set null,
     primary key (id, version)
 );
 
@@ -72,7 +72,7 @@ create table if not exists public.transactions (
 create table if not exists public.settings (
     key text primary key,
     value jsonb not null,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- 1.6 Scenarios Table
@@ -84,7 +84,7 @@ create table if not exists public.scenarios (
     updated_at timestamptz not null default now(),
     archived_at timestamptz,
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- 1.7 Scenario Items Table
@@ -105,7 +105,7 @@ create table if not exists public.scenario_items (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     created_by_user text,
-    user_id uuid not null default auth.uid() references auth.users(id) on delete cascade
+    user_id uuid default auth.uid() references auth.users(id) on delete set null
 );
 
 -- ====================================================================
@@ -582,7 +582,14 @@ create policy "accounts_select_authenticated" on public.accounts
 
 create policy "accounts_insert_editors" on public.accounts
   for insert to authenticated
-  with check ((select private.current_user_role()) in ('admin', 'editor'));
+  with check (
+    (select private.current_user_role()) in ('admin', 'editor')
+    and (
+      (select private.current_user_role()) = 'admin'
+      or allowed_emails is null
+      or cardinality(allowed_emails) = 0
+    )
+  );
 
 create policy "accounts_update_editors" on public.accounts
   for update to authenticated
@@ -686,7 +693,7 @@ create policy "transactions_delete_admin" on public.transactions
 create policy "settings_select_authenticated" on public.settings
   for select to authenticated
   using (
-    key <> 'admin_master_password'
+    key not in ('admin_master_password', 'user_roles')
     or (select private.current_user_role()) = 'admin'
   );
 
@@ -920,3 +927,341 @@ create policy "mcp_tokens_revoke_own_or_admin" on public.mcp_tokens
       or (select private.current_user_role()) = 'admin'
     )
   );
+
+-- ====================================================================
+-- 7. WEB ACID RPCs, VERSION IMMUTABILITY GUARD & NORMALIZED UNIQUENESS
+-- ====================================================================
+
+create or replace function public.get_my_role()
+returns text
+language sql
+stable
+security invoker
+set search_path = ''
+as $$
+  select private.current_user_role();
+$$;
+
+revoke all on function public.get_my_role() from public;
+revoke all on function public.get_my_role() from anon;
+grant execute on function public.get_my_role() to authenticated;
+
+create unique index if not exists uq_accounts_active_name
+  on public.accounts (lower(regexp_replace(trim(name), '\s+', ' ', 'g')))
+  where is_active = true;
+
+create unique index if not exists uq_categories_active_name_type
+  on public.categories (lower(regexp_replace(trim(name), '\s+', ' ', 'g')), type)
+  where is_active = true;
+
+create or replace function private.guard_transaction_version_immutability()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if new is not distinct from old then
+    return new;
+  end if;
+
+  if old.replaced_by_version is not null then
+    raise exception 'CONFLICT: A versão v% da transação % já foi substituída (por v%) e é imutável.',
+      old.version, old.id, old.replaced_by_version;
+  end if;
+
+  if new.account_id is distinct from old.account_id
+     or new.category_id is distinct from old.category_id
+     or new.description is distinct from old.description
+     or new.amount is distinct from old.amount
+     or new.date is distinct from old.date
+     or new.status is distinct from old.status
+     or new.member is distinct from old.member
+     or new.is_deleted is distinct from old.is_deleted
+     or new.created_at is distinct from old.created_at
+     or new.created_by_user is distinct from old.created_by_user then
+    raise exception 'CONFLICT: Versão v% da transação % é imutável; crie uma nova versão em vez de sobrescrever.',
+      old.version, old.id;
+  end if;
+
+  if new.is_active <> false or new.replaced_by_version is null or new.replaced_by_version <= old.version then
+    raise exception 'CONFLICT: Transição de estado inválida na versão v% da transação %.',
+      old.version, old.id;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function private.guard_transaction_version_immutability() from public;
+revoke all on function private.guard_transaction_version_immutability() from anon;
+grant execute on function private.guard_transaction_version_immutability() to authenticated;
+grant execute on function private.guard_transaction_version_immutability() to service_role;
+
+drop trigger if exists trg_transactions_immutability on public.transactions;
+create trigger trg_transactions_immutability
+  before update on public.transactions
+  for each row
+  execute function private.guard_transaction_version_immutability();
+
+create or replace function public.web_commit_transaction_batch(
+  p_updates jsonb,
+  p_creations jsonb
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_actor_email text;
+  v_upd jsonb;
+  v_cr jsonb;
+  v_latest public.transactions%rowtype;
+  v_inserted public.transactions%rowtype;
+  v_tx_id text;
+  v_expected_version integer;
+  v_allow_confirmed boolean;
+  v_is_restore boolean;
+  v_next_deleted boolean;
+  v_next_active boolean;
+  v_next_version integer;
+  v_updated_rows jsonb := '[]'::jsonb;
+  v_created_rows jsonb := '[]'::jsonb;
+begin
+  if auth.uid() is null or private.current_user_role() not in ('admin', 'editor') then
+    raise exception 'Permissão negada: apenas administradores ou editores podem salvar movimentações.'
+      using errcode = '42501';
+  end if;
+  v_actor_email := coalesce(nullif(trim(auth.jwt() ->> 'email'), ''), 'unknown');
+
+  for v_upd in select value from jsonb_array_elements(coalesce(p_updates, '[]'::jsonb)) loop
+    v_tx_id := v_upd ->> 'id';
+    v_expected_version := (v_upd ->> 'expected_version')::integer;
+    v_allow_confirmed := coalesce((v_upd ->> 'allow_confirmed')::boolean, false);
+    v_is_restore := coalesce((v_upd ->> 'is_restore')::boolean, false);
+
+    select * into v_latest from public.transactions where id = v_tx_id order by version desc limit 1 for update;
+    if not found then
+      raise exception 'CONFLICT: Transação % não encontrada ou sem permissão.', v_tx_id;
+    end if;
+    if v_latest.version <> v_expected_version then
+      raise exception 'CONFLICT: Transação % foi alterada por outro acesso (esperada v%, atual v%). Recarregue e tente novamente.',
+        v_tx_id, v_expected_version, v_latest.version;
+    end if;
+    if v_latest.replaced_by_version is not null then
+      raise exception 'CONFLICT: Transação % (v%) já foi substituída.', v_tx_id, v_latest.version;
+    end if;
+    if v_is_restore then
+      if not v_latest.is_deleted then
+        raise exception 'CONFLICT: Transação % não está na lixeira.', v_tx_id;
+      end if;
+    else
+      if not v_latest.is_active or v_latest.is_deleted then
+        raise exception 'CONFLICT: Transação % não está mais ativa.', v_tx_id;
+      end if;
+      if v_latest.status = 'confirmed' and not v_allow_confirmed then
+        raise exception 'CONFLICT: Transação % já está confirmada e exige desbloqueio explícito.', v_tx_id;
+      end if;
+    end if;
+
+    v_next_version := v_latest.version + 1;
+    v_next_deleted := coalesce((v_upd ->> 'is_deleted')::boolean, false);
+    v_next_active := case when v_next_deleted then false else coalesce((v_upd ->> 'is_active')::boolean, true) end;
+
+    update public.transactions
+    set is_active = false, replaced_by_version = v_next_version, updated_at = v_now
+    where id = v_latest.id and version = v_latest.version;
+
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    ) values (
+      v_latest.id, v_next_version,
+      coalesce(v_upd ->> 'account_id', v_latest.account_id),
+      coalesce(v_upd ->> 'category_id', v_latest.category_id),
+      coalesce(v_upd ->> 'description', v_latest.description),
+      coalesce((v_upd ->> 'amount')::numeric, v_latest.amount),
+      coalesce(v_upd ->> 'date', v_latest.date),
+      coalesce(v_upd ->> 'status', v_latest.status),
+      v_next_active, v_next_deleted, v_latest.parent_id,
+      coalesce(v_upd ->> 'import_batch_id', v_latest.import_batch_id),
+      null, coalesce(v_upd ->> 'member', v_latest.member),
+      v_latest.created_at, v_now, v_actor_email, coalesce(v_latest.user_id, auth.uid())
+    ) returning * into v_inserted;
+
+    v_updated_rows := v_updated_rows || jsonb_build_array(to_jsonb(v_inserted));
+  end loop;
+
+  for v_cr in select value from jsonb_array_elements(coalesce(p_creations, '[]'::jsonb)) loop
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    ) values (
+      v_cr ->> 'id', 1, v_cr ->> 'account_id', v_cr ->> 'category_id', v_cr ->> 'description',
+      (v_cr ->> 'amount')::numeric, v_cr ->> 'date', v_cr ->> 'status', true, false,
+      v_cr ->> 'parent_id', v_cr ->> 'import_batch_id', null, coalesce(v_cr ->> 'member', 'Casal'),
+      coalesce((v_cr ->> 'created_at')::timestamptz, v_now), v_now, v_actor_email, auth.uid()
+    ) returning * into v_inserted;
+
+    v_created_rows := v_created_rows || jsonb_build_array(to_jsonb(v_inserted));
+  end loop;
+
+  return jsonb_build_object('updated', v_updated_rows, 'created', v_created_rows);
+end;
+$$;
+
+revoke all on function public.web_commit_transaction_batch(jsonb, jsonb) from public;
+revoke all on function public.web_commit_transaction_batch(jsonb, jsonb) from anon;
+grant execute on function public.web_commit_transaction_batch(jsonb, jsonb) to authenticated;
+
+create or replace function public.web_promote_scenario_items(
+  p_scenario_id text,
+  p_items jsonb
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_actor_email text;
+  v_scen public.scenarios%rowtype;
+  v_entry jsonb;
+  v_item public.scenario_items%rowtype;
+  v_tx public.transactions%rowtype;
+  v_final_amount numeric;
+  v_final_date text;
+  v_final_desc text;
+  v_promoted jsonb := '[]'::jsonb;
+begin
+  if auth.uid() is null or private.current_user_role() not in ('admin', 'editor') then
+    raise exception 'Permissão negada: apenas administradores ou editores podem promover cenários.'
+      using errcode = '42501';
+  end if;
+  v_actor_email := coalesce(nullif(trim(auth.jwt() ->> 'email'), ''), 'unknown');
+
+  select * into v_scen from public.scenarios where id = p_scenario_id for update;
+  if not found then
+    raise exception 'CONFLICT: Cenário % não encontrado.', p_scenario_id;
+  end if;
+  if v_scen.archived_at is not null then
+    raise exception 'CONFLICT: Não é possível promover itens de um cenário arquivado.';
+  end if;
+
+  for v_entry in select value from jsonb_array_elements(coalesce(p_items, '[]'::jsonb)) loop
+    select * into v_item
+    from public.scenario_items
+    where id = (v_entry ->> 'item_id') and scenario_id = p_scenario_id
+    for update;
+
+    if not found then
+      raise exception 'CONFLICT: Item % não encontrado no cenário.', (v_entry ->> 'item_id');
+    end if;
+    if v_item.status <> 'draft' then
+      raise exception 'CONFLICT: Item "%" já foi materializado anteriormente.', v_item.description;
+    end if;
+
+    v_final_amount := coalesce((v_entry ->> 'final_amount')::numeric, v_item.amount);
+    v_final_date := coalesce(v_entry ->> 'final_date', v_item.date);
+    v_final_desc := coalesce(nullif(trim(v_entry ->> 'final_description'), ''), v_item.description);
+
+    insert into public.transactions (
+      id, version, account_id, category_id, description, amount, date, status,
+      is_active, is_deleted, parent_id, import_batch_id, replaced_by_version,
+      member, created_at, updated_at, created_by_user, user_id
+    ) values (
+      v_entry ->> 'tx_id', 1, v_entry ->> 'account_id', v_entry ->> 'category_id', v_final_desc,
+      case when v_item.type = 'income' then abs(v_final_amount) else -abs(v_final_amount) end,
+      v_final_date, v_entry ->> 'tx_status', true, false, null, null, null,
+      coalesce(v_entry ->> 'member', v_item.member, 'Casal'), v_now, v_now, v_actor_email, auth.uid()
+    ) returning * into v_tx;
+
+    update public.scenario_items
+    set status = 'materialized', materialized_transaction_id = v_tx.id,
+        valor_orcado = v_item.amount, data_orcada = v_item.date,
+        account_id = v_tx.account_id, category_id = v_tx.category_id, updated_at = v_now
+    where id = v_item.id;
+
+    v_promoted := v_promoted || jsonb_build_array(jsonb_build_object(
+      'scenario_item_id', v_item.id, 'transaction_id', v_tx.id,
+      'description', v_tx.description, 'amount', v_tx.amount,
+      'date', v_tx.date, 'status', v_tx.status
+    ));
+  end loop;
+
+  return jsonb_build_object('promoted', v_promoted);
+end;
+$$;
+
+revoke all on function public.web_promote_scenario_items(text, jsonb) from public;
+revoke all on function public.web_promote_scenario_items(text, jsonb) from anon;
+grant execute on function public.web_promote_scenario_items(text, jsonb) to authenticated;
+
+grant usage on schema private to service_role;
+
+create or replace function private.guard_accounts_allowed_emails()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if current_user not in ('service_role', 'postgres')
+     and new.allowed_emails is distinct from old.allowed_emails
+     and private.current_user_role() <> 'admin' then
+    raise exception 'Permissão negada: apenas administradores podem alterar a privacidade (allowed_emails) de contas.'
+      using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function private.guard_accounts_allowed_emails() from public;
+revoke all on function private.guard_accounts_allowed_emails() from anon;
+grant execute on function private.guard_accounts_allowed_emails() to authenticated;
+grant execute on function private.guard_accounts_allowed_emails() to service_role;
+
+drop trigger if exists trg_accounts_allowed_emails_admin_only on public.accounts;
+create trigger trg_accounts_allowed_emails_admin_only
+  before update on public.accounts
+  for each row
+  execute function private.guard_accounts_allowed_emails();
+
+create or replace function private.guard_materialized_scenario_item()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if old.status = 'materialized' then
+    if tg_op = 'DELETE' then
+      if (current_user in ('service_role', 'postgres') or private.current_user_role() = 'admin')
+         and not exists (select 1 from public.scenarios s where s.id = old.scenario_id) then
+        return old;
+      end if;
+      raise exception 'CONFLICT: Itens já promovidos ao fluxo real não podem ser excluídos do cenário.';
+    end if;
+    if new is distinct from old then
+      raise exception 'CONFLICT: Item "%" já foi promovido ao fluxo real e está congelado.', old.description;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function private.guard_materialized_scenario_item() from public;
+revoke all on function private.guard_materialized_scenario_item() from anon;
+grant execute on function private.guard_materialized_scenario_item() to authenticated;
+grant execute on function private.guard_materialized_scenario_item() to service_role;
+
+drop trigger if exists trg_scenario_items_freeze_materialized on public.scenario_items;
+create trigger trg_scenario_items_freeze_materialized
+  before update or delete on public.scenario_items
+  for each row
+  execute function private.guard_materialized_scenario_item();

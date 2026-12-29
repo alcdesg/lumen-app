@@ -14,7 +14,11 @@ class Scenario {
     created_by_user = null,
     user_id = null
   }) {
-    this.id = id || `scen-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    this.id = id || (
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `scen-${crypto.randomUUID()}`
+        : `scen-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
+    );
     this.name = name ? name.trim() : '';
     this.description = description ? description.trim() : '';
     this.created_at = created_at || new Date().toISOString();

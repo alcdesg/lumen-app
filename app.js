@@ -31,7 +31,11 @@ class ApplicationController {
         search: '',
         type: 'all',
         account: 'all',
-        status: 'all'
+        status: 'all',
+        member: 'all',
+        showTrash: false,
+        startDate: '',
+        endDate: ''
       },
       importState: {
         status: 'idle',
@@ -42,19 +46,71 @@ class ApplicationController {
       }
     };
 
-    // Initialize Theme preference based on the active user settings
-    const activeUser = sessionStorage.getItem("lumen_active_user") || "Casal";
-    const savedTheme = localStorage.getItem(`lumen_theme_${activeUser}`) || localStorage.getItem("lumen_theme") || "dark";
-    localStorage.setItem("lumen_theme", savedTheme);
-    if (savedTheme === "light") {
-      document.body.classList.add("light-theme");
-    } else {
-      document.body.classList.remove("light-theme");
-    }
+    // Apply saved device theme immediately (re-synced per authenticated email after app.init())
+    this.applySavedTheme();
     this.syncTimeout = null;
     this.isSyncing = false;
     this.pendingSync = false;
     this.isQuickAddSubmitting = false;
+    this._quickAddStatusManuallySet = false;
+  }
+
+  getThemeStorageKey() {
+    const email = this.storage && this.storage.currentUserEmail
+      ? this.storage.currentUserEmail.toLowerCase().trim()
+      : null;
+    return email ? `lumen_theme_${email}` : 'lumen_theme';
+  }
+
+  applySavedTheme() {
+    const userKey = this.getThemeStorageKey();
+    const savedTheme = localStorage.getItem(userKey) || localStorage.getItem('lumen_theme') || 'dark';
+    localStorage.setItem('lumen_theme', savedTheme);
+    if (savedTheme === 'light') {
+      document.body.classList.add('light-theme');
+    } else {
+      document.body.classList.remove('light-theme');
+    }
+    this.updateThemeUI();
+  }
+
+  setTheme(theme) {
+    const normalized = theme === 'light' ? 'light' : 'dark';
+    const userKey = this.getThemeStorageKey();
+    localStorage.setItem(userKey, normalized);
+    localStorage.setItem('lumen_theme', normalized);
+    if (normalized === 'light') {
+      document.body.classList.add('light-theme');
+    } else {
+      document.body.classList.remove('light-theme');
+    }
+    this.updateThemeUI();
+  }
+
+  resetSessionScopedState() {
+    this.state.mcpTokensReqSeq = (this.state.mcpTokensReqSeq || 0) + 1;
+    this.state.mcpNewTokenReveal = null;
+    this.state.mcpTokens = [];
+    this.state.mcpTokensLoaded = false;
+    this.state.mcpTokensLoading = false;
+    this.state.mcpCurrentUserId = null;
+    this.state.mcpTokensError = null;
+    this.state.usersListReqSeq = (this.state.usersListReqSeq || 0) + 1;
+    this.state.usersList = [];
+    this.state.usersListLoaded = false;
+    this.state.usersListLoading = false;
+    this.state.usersListError = null;
+  }
+
+  _handleSessionExpiredIfNeeded(wasConnected) {
+    if (wasConnected && !this.storage.isSupabaseConnected()) {
+      this.resetSessionScopedState();
+      const setupScreen = document.getElementById('setup-screen');
+      if (setupScreen) setupScreen.classList.add('active');
+      this.updateSyncUI();
+      return true;
+    }
+    return false;
   }
 
   async start() {
@@ -118,46 +174,40 @@ class ApplicationController {
     if (this.storage.isSupabaseConnected()) {
       setupScreen.classList.remove('active');
       if (warningBar) warningBar.style.display = 'none';
-      
-      // Auto-resolve dynamic user profile name based on verified Supabase session email
-      const email = this.storage.currentUserEmail || localStorage.getItem("lumen_supabase_email");
-      if (email) {
-        let activeUser = "Casal";
-        const emailLower = email.toLowerCase().trim();
-        if (emailLower === 'neto_gurgel@hotmail.com' || emailLower === 'alcides@lumen.com.br') activeUser = "Alcides";
-        else if (emailLower === 'paula@lumen.com.br') activeUser = "Paula";
-        sessionStorage.setItem("lumen_active_user", activeUser);
-      }
+      this.applySavedTheme();
     } else {
       setupScreen.classList.add('active');
       if (warningBar) warningBar.style.display = 'none';
 
       // Prefill URL and Key inputs if saved or configured via window config
-      const savedUrl = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || localStorage.getItem("lumen_supabase_url");
-      const savedKey = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || localStorage.getItem("lumen_supabase_key");
+      const savedUrl = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || localStorage.getItem("lumen_supabase_url") || "https://jmxhhxitjqwjymwwzcvo.supabase.co";
+      const savedKey = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || localStorage.getItem("lumen_supabase_key") || "";
       const savedEmail = localStorage.getItem("lumen_supabase_email");
 
       const urlInput = document.getElementById('setup-sb-url');
       const keyInput = document.getElementById('setup-sb-key');
       const emailInput = document.getElementById('setup-sb-email');
+      const hiddenApiConfig = document.getElementById('saas-hidden-api-config');
 
       if (urlInput && savedUrl) urlInput.value = savedUrl;
       if (keyInput && savedKey) keyInput.value = savedKey;
       if (emailInput && savedEmail) emailInput.value = savedEmail;
-    }
-  }
 
-  selectUserInSetup(username) {
-    // Stubbed out as user profile is now resolved dynamically via authenticated email
-    sessionStorage.setItem("lumen_active_user", username);
+      // Auto-expand server config on fresh browsers where SUPABASE_KEY isn't configured yet
+      if (hiddenApiConfig && !savedKey) {
+        hiddenApiConfig.style.display = 'flex';
+      }
+    }
   }
 
   updateWelcomeText() {
     const welcomeEl = document.getElementById('header-user-welcome');
     if (welcomeEl) {
-      const activeUser = sessionStorage.getItem("lumen_active_user") || "Casal";
+      const displayName = this.storage.isSupabaseConnected()
+        ? this.app.getDisplayNameForEmail(this.app.currentUserEmail)
+        : (this.storage.isOneDriveConnected() ? 'Modo Local' : 'Modo Demo');
       const roleText = this.app.userRole === 'admin' ? 'Administrador' : (this.app.userRole === 'editor' ? 'Editor' : 'Leitor');
-      welcomeEl.textContent = `Olá, ${activeUser}! (${roleText})`;
+      welcomeEl.textContent = `Olá, ${displayName}! (${roleText})`;
     }
   }
 
@@ -225,7 +275,11 @@ class ApplicationController {
 
     try {
       console.log("Iniciando sincronização de dados...");
+      const wasConnected = this.storage.isSupabaseConnected();
       await this.app.init();
+      if (this._handleSessionExpiredIfNeeded(wasConnected)) {
+        return;
+      }
       this.updateWelcomeText();
       this.updateHeaderDate();
       this.updateSyncUI();
@@ -282,6 +336,9 @@ class ApplicationController {
     if (this.storage.isSupabaseConnected()) {
       try {
         await this.app.init();
+        if (this._handleSessionExpiredIfNeeded(true)) {
+          return;
+        }
         this.updateWelcomeText();
       } catch (err) {
         console.warn("Falha ao sincronizar dados na navegação. Usando cache local:", err);
@@ -352,14 +409,12 @@ class ApplicationController {
 
     contentView.innerHTML = html;
 
-    // Toggle global add transaction button visibility based on permissions and active tab
+    // Toggle global add transaction button visibility via hidden attribute (works cleanly on both desktop flex and mobile FAB)
     const addBtn = document.getElementById('global-add-tx-btn');
     if (addBtn) {
-      if (!this.app.canEdit() || this.state.currentTab === 'scenarios') {
-        addBtn.style.display = 'none';
-      } else {
-        addBtn.style.display = 'block';
-      }
+      const shouldHide = !this.app.canEdit() || this.state.currentTab === 'scenarios';
+      addBtn.hidden = shouldHide;
+      addBtn.style.display = '';
     }
     
     // Bind specific events for the active page
@@ -372,7 +427,7 @@ class ApplicationController {
   }
 
   /**
-   * Updates the synchronization pills in the sidebar (both OneDrive and Supabase).
+   * Updates the synchronization pills and unified session action button in the sidebar.
    */
   updateSyncUI() {
     const odPill = document.getElementById('onedrive-sync-pill');
@@ -380,7 +435,6 @@ class ApplicationController {
     const odStatusText = odPill ? odPill.querySelector('.pill-text') : null;
 
     const sbPill = document.getElementById('supabase-sync-pill');
-    const sbConnectBtn = document.getElementById('connect-supabase-sidebar-btn');
     const sbStatusText = sbPill ? sbPill.querySelector('.pill-text') : null;
 
     const isSbConnected = this.storage.isSupabaseConnected();
@@ -392,16 +446,12 @@ class ApplicationController {
         sbPill.style.display = 'flex';
         sbPill.classList.remove('disconnected');
         sbPill.classList.add('connected');
-        if (sbStatusText) sbStatusText.textContent = 'Supabase Ativo';
-        if (sbConnectBtn) {
-          sbConnectBtn.textContent = 'Desconectar';
-          sbConnectBtn.title = 'Desconectar do Supabase Cloud';
-        }
+        if (sbStatusText) sbStatusText.textContent = 'Nuvem Ativa';
       }
     } else {
       if (sbPill) sbPill.style.display = 'none';
       if (odPill) {
-        odPill.style.display = 'flex';
+        odPill.style.display = isOdConnected ? 'flex' : 'none';
         if (isOdConnected) {
           odPill.classList.remove('disconnected');
           odPill.classList.add('connected');
@@ -410,23 +460,25 @@ class ApplicationController {
             odConnectBtn.textContent = 'Desconectar';
             odConnectBtn.title = 'Desconectar da pasta do OneDrive';
           }
-        } else {
-          odPill.classList.remove('connected');
-          odPill.classList.add('disconnected');
-          if (odStatusText) odStatusText.textContent = 'Local (Offline)';
-          if (odConnectBtn) {
-            odConnectBtn.textContent = 'Conectar';
-            odConnectBtn.title = 'Conectar pasta do OneDrive para backup';
-          }
         }
       }
     }
 
     const logoutBtn = document.getElementById('logout-btn');
+    const logoutText = document.getElementById('logout-btn-text');
     const setupScreen = document.getElementById('setup-screen');
     const isSetupActive = setupScreen && setupScreen.classList.contains('active');
     if (logoutBtn) {
       logoutBtn.style.display = isSetupActive ? 'none' : 'flex';
+      if (isSbConnected) {
+        if (logoutText) logoutText.textContent = 'Sair';
+        logoutBtn.style.borderColor = 'var(--color-expense)';
+        logoutBtn.style.color = 'var(--color-expense)';
+      } else {
+        if (logoutText) logoutText.textContent = 'Entrar na Nuvem';
+        logoutBtn.style.borderColor = 'var(--accent-primary)';
+        logoutBtn.style.color = 'var(--accent-primary)';
+      }
     }
   }
 
@@ -478,26 +530,56 @@ class ApplicationController {
         const warningBar = document.getElementById('demo-warning-bar');
         if (warningBar) warningBar.style.display = 'block';
 
-        // Clear any stale email identity before entering guest demo mode
+        // Always isolate Demo Mode with fresh fictional seed data (never expose stale cloud cache!)
         localStorage.removeItem("lumen_supabase_email");
         this.storage.currentUserEmail = null;
+        this.storage.populateDemoSeedData();
+        this.resetSessionScopedState();
 
-        // Popula as sementes de teste sob demanda caso o LocalStorage esteja vazio
-        const accountsCached = localStorage.getItem("lumen_accounts");
-        if (!accountsCached || accountsCached === "[]") {
-          this.storage.populateDemoSeedData();
-        }
         await this.app.init();
 
         // Enforce guest viewer role and re-filter visible data
-        sessionStorage.setItem("lumen_active_user", "Casal");
         this.app.currentUserEmail = null;
         this.app.userRole = 'viewer';
         this.app.filterVisibleData();
 
+        this.applySavedTheme();
         this.updateWelcomeText();
         this.updateSyncUI();
         this.renderActivePage();
+      });
+    }
+
+    // 0.3 Forgot password link
+    const forgotPwdLink = document.getElementById('forgot-password-link');
+    if (forgotPwdLink) {
+      forgotPwdLink.addEventListener('click', async (e) => {
+        e.preventDefault();
+        const emailField = document.getElementById('setup-sb-email');
+        const defaultEmail = emailField ? emailField.value.trim() : '';
+        const email = prompt('Digite o e-mail da sua conta para enviar o link de redefinição de senha:', defaultEmail);
+        if (!email || !email.trim()) return;
+
+        const url = (document.getElementById('setup-sb-url')?.value || '').trim() ||
+          (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) ||
+          localStorage.getItem('lumen_supabase_url') ||
+          'https://jmxhhxitjqwjymwwzcvo.supabase.co';
+        const key = (document.getElementById('setup-sb-key')?.value || '').trim() ||
+          (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) ||
+          localStorage.getItem('lumen_supabase_key') || '';
+
+        if (!key) {
+          alert('Informe a Anon Key em "Configurar servidor Supabase" antes de solicitar recuperação de senha, ou peça ao administrador do Lumen.');
+          const cfg = document.getElementById('saas-hidden-api-config');
+          if (cfg) cfg.style.display = 'flex';
+          return;
+        }
+        try {
+          await this.storage.sendPasswordReset(url, key, email);
+          alert(`Se existir uma conta para ${email.trim()}, enviamos um link de redefinição para a caixa de entrada (ou peça ao administrador para redefinir).`);
+        } catch (err) {
+          alert('Não foi possível enviar o e-mail de recuperação: ' + err.message);
+        }
       });
     }
 
@@ -517,61 +599,37 @@ class ApplicationController {
         if (!url) url = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || localStorage.getItem("lumen_supabase_url") || "https://jmxhhxitjqwjymwwzcvo.supabase.co";
         if (!key) key = (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || localStorage.getItem("lumen_supabase_key") || "";
 
+        if (!key) {
+          const cfg = document.getElementById('saas-hidden-api-config');
+          if (cfg) cfg.style.display = 'flex';
+          alert('Cole a Anon Key do Supabase em "Configurar servidor Supabase" para iniciar sessão neste navegador.');
+          document.getElementById('setup-sb-key')?.focus();
+          return;
+        }
+
         const submitBtn = setupSbForm.querySelector('button[type="submit"]');
         const originalText = submitBtn.textContent;
         submitBtn.textContent = 'Conectando...';
         submitBtn.setAttribute('disabled', 'true');
 
         try {
-          // Snapshot local data BEFORE login/init so migration check has real offline data
-          const localSnapshot = this.storage.loadFromLocalStorage();
-
-          // Connect and authenticate
           await this.storage.loginSupabase(url, key, email, pass, remember);
+          this.storage.clearLocalFinancialCache();
+          this.resetSessionScopedState();
 
-          // Initialize app with Supabase cloud data
           await this.app.init();
-
-          // Ativa escuta em tempo real para o novo usuário
           this.initializeRealtime();
-
-          // Auto-migration check: Admin-only, checked against unfiltered cloud DB & pre-login snapshot
-          if (
-            this.app.isAdmin() &&
-            this.app.allAccounts.length === 0 &&
-            this.app.allTransactions.length === 0 &&
-            (localSnapshot.accounts.length > 0 || localSnapshot.transactions.length > 0)
-          ) {
-            if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
-              await this.storage.migrateLocalDataToSupabase(localSnapshot, true);
-              await this.app.init();
-            }
-          }
 
           const setupScreen = document.getElementById('setup-screen');
           if (setupScreen) setupScreen.classList.remove('active');
           const warningBar = document.getElementById('demo-warning-bar');
           if (warningBar) warningBar.style.display = 'none';
 
-          const verifiedEmail = this.storage.currentUserEmail || email;
-          let activeUser = "Casal";
-          const emailLower = verifiedEmail.toLowerCase().trim();
-          if (emailLower === 'neto_gurgel@hotmail.com' || emailLower === 'alcides@lumen.com.br') activeUser = "Alcides";
-          else if (emailLower === 'paula@lumen.com.br') activeUser = "Paula";
-          sessionStorage.setItem("lumen_active_user", activeUser);
-
-          this.state.mcpTokensReqSeq = (this.state.mcpTokensReqSeq || 0) + 1;
-          this.state.mcpNewTokenReveal = null;
-          this.state.mcpTokens = [];
-          this.state.mcpTokensLoaded = false;
-          this.state.mcpTokensLoading = false;
-          this.state.mcpCurrentUserId = null;
-          this.state.mcpTokensError = null;
+          this.applySavedTheme();
           this.updateWelcomeText();
           this.updateSyncUI();
+          this.updateTasksBadge();
           this.renderActivePage();
-
-          alert('Conectado ao Supabase Cloud com sucesso! Seus dados estão sincronizados.');
         } catch (err) {
           alert('Erro de conexão com o Supabase: ' + err.message);
         } finally {
@@ -581,71 +639,53 @@ class ApplicationController {
       });
     }
 
-    // 1. OneDrive Connection Button
+    // 1. OneDrive Connection Button (Offline mode only)
     const connectBtn = document.getElementById('connect-onedrive-btn');
-    connectBtn.addEventListener('click', async () => {
-      if (this.storage.isOneDriveConnected()) {
-        if (confirm('Deseja desconectar a pasta do OneDrive? O aplicativo voltará a salvar os dados no navegador.')) {
-          await this.storage.disconnectOneDriveFolder();
-          await this.app.init(); // Reload from localStorage
-          this.updateSyncUI();
-          const warningBar = document.getElementById('demo-warning-bar');
-          if (warningBar) warningBar.style.display = 'block';
-          this.renderActivePage();
-        }
-      } else {
-        try {
-          alert('Selecione a pasta do OneDrive configurada em seu computador.');
-          const connected = await this.storage.connectOneDriveFolder();
-          if (connected) {
-            await this.app.init(); // Reload from files
-            this.updateSyncUI();
-            const warningBar = document.getElementById('demo-warning-bar');
-            if (warningBar) warningBar.style.display = 'none';
-            this.renderActivePage();
-          }
-        } catch (e) {
-          alert('Não foi possível conectar a pasta: ' + e.message);
-        }
-      }
-    });
-
-    // 1.5 Supabase Sidebar Disconnect Button
-    const sbSidebarBtn = document.getElementById('connect-supabase-sidebar-btn');
-    if (sbSidebarBtn) {
-      sbSidebarBtn.addEventListener('click', async () => {
-        if (confirm('Deseja mesmo desconectar do Supabase Cloud? O aplicativo voltará ao modo local offline.')) {
-          try {
-            await this.storage.logoutSupabase();
-            this.state.mcpTokensReqSeq = (this.state.mcpTokensReqSeq || 0) + 1;
-            this.state.mcpNewTokenReveal = null;
-            this.state.mcpTokens = [];
-            this.state.mcpTokensLoaded = false;
-            this.state.mcpTokensLoading = false;
-            this.state.mcpCurrentUserId = null;
-            this.state.mcpTokensError = null;
-            await this.app.init(); // Reload from localStorage
+    if (connectBtn) {
+      connectBtn.addEventListener('click', async () => {
+        if (this.storage.isOneDriveConnected()) {
+          if (confirm('Deseja desconectar a pasta do OneDrive? O aplicativo voltará ao modo local.')) {
+            await this.storage.disconnectOneDriveFolder();
+            await this.app.init();
             this.updateSyncUI();
             const warningBar = document.getElementById('demo-warning-bar');
             if (warningBar) warningBar.style.display = 'block';
             this.renderActivePage();
-            alert('Desconectado do Supabase Cloud. Voltando ao banco local do navegador.');
-          } catch (err) {
-            alert('Erro ao desconectar: ' + err.message);
+          }
+        } else {
+          try {
+            alert('Selecione a pasta do OneDrive configurada em seu computador.');
+            const connected = await this.storage.connectOneDriveFolder();
+            if (connected) {
+              await this.app.init();
+              this.updateSyncUI();
+              const warningBar = document.getElementById('demo-warning-bar');
+              if (warningBar) warningBar.style.display = 'none';
+              this.renderActivePage();
+            }
+          } catch (e) {
+            alert('Não foi possível conectar a pasta: ' + e.message);
           }
         }
       });
     }
 
-    // 1.8 Logout Button Click Handler
+    // 1.8 Unified Logout / Enter Cloud Button Click Handler
     const logoutBtn = document.getElementById('logout-btn');
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
-        if (confirm("Deseja mesmo sair da sua conta e desconectar do Supabase?")) {
-          this.state.mcpNewTokenReveal = null;
+        if (!this.storage.isSupabaseConnected()) {
+          // In Demo Mode: open Login screen directly
+          const setupScreen = document.getElementById('setup-screen');
+          if (setupScreen) setupScreen.classList.add('active');
+          this.updateSyncUI();
+          return;
+        }
+        if (confirm("Deseja mesmo sair da sua conta?")) {
+          this.resetSessionScopedState();
           try {
             await this.storage.logoutSupabase();
-            window.location.reload(); // Hard reload to clear state and show login screen
+            window.location.reload();
           } catch (err) {
             alert("Erro ao deslogar: " + err.message);
           }
@@ -758,17 +798,30 @@ class ApplicationController {
     toggleExpense.addEventListener('click', () => setQuickAddType('expense'));
     toggleIncome.addEventListener('click', () => setQuickAddType('income'));
 
+    // Auto-update #tx-status when #tx-date changes (unless user explicitly overrode status)
+    const txDateEl = document.getElementById('tx-date');
+    const txStatusEl = document.getElementById('tx-status');
+    if (txDateEl && txStatusEl) {
+      txStatusEl.addEventListener('change', () => {
+        this._quickAddStatusManuallySet = true;
+      });
+      txDateEl.addEventListener('change', () => {
+        if (!this._quickAddStatusManuallySet && txDateEl.value) {
+          const today = new Date().toLocaleDateString('en-CA');
+          txStatusEl.value = txDateEl.value <= today ? 'confirmed' : 'planned';
+        }
+      });
+    }
+
     // Theme Toggle Click Handler
     const themeToggleBtn = document.getElementById('theme-toggle-btn');
     if (themeToggleBtn) {
       themeToggleBtn.addEventListener('click', () => {
-        document.body.classList.toggle('light-theme');
         const isLight = document.body.classList.contains('light-theme');
-        const theme = isLight ? 'light' : 'dark';
-        const activeUser = sessionStorage.getItem("lumen_active_user") || "Casal";
-        localStorage.setItem('lumen_theme', theme);
-        localStorage.setItem(`lumen_theme_${activeUser}`, theme);
-        this.updateThemeUI();
+        this.setTheme(isLight ? 'dark' : 'light');
+        if (this.state.currentTab === 'settings') {
+          this.renderActivePage();
+        }
       });
     }
 
@@ -781,7 +834,8 @@ class ApplicationController {
         const name = prompt(`Criar Nova Categoria de ${labelType}:\nDigite o nome da categoria:`);
         if (name && name.trim()) {
           const cleanName = name.trim();
-          let cat = this.app.categories.find(c => c.name.toLowerCase() === cleanName.toLowerCase() && c.type === type);
+          const norm = normalizeName(cleanName);
+          let cat = this.app.categories.find(c => c.is_active && normalizeName(c.name) === norm && c.type === type);
           if (!cat) {
             try {
               cat = this.app.addCategory({ name: cleanName, type });
@@ -791,7 +845,6 @@ class ApplicationController {
               return;
             }
           }
-          // Reload options and auto-select new category
           this.populateQuickAddCategories(type);
           const catSelect = document.getElementById('tx-category');
           if (catSelect) {
@@ -808,7 +861,8 @@ class ApplicationController {
         const name = prompt("Criar Nova Conta:\nDigite o nome da conta:");
         if (name && name.trim()) {
           const cleanName = name.trim();
-          let acc = this.app.accounts.find(a => a.name.toLowerCase() === cleanName.toLowerCase());
+          const norm = normalizeName(cleanName);
+          let acc = this.app.accounts.find(a => a.is_active && normalizeName(a.name) === norm);
           if (!acc) {
             try {
               acc = this.app.addAccount({ name: cleanName, initial_balance: 0 });
@@ -818,7 +872,6 @@ class ApplicationController {
               return;
             }
           }
-          // Reload options and auto-select new account
           this.populateQuickAddAccounts();
           const accSelect = document.getElementById('tx-account');
           if (accSelect) {
@@ -890,14 +943,16 @@ class ApplicationController {
     
     // Clear and reset form fields
     quickAddForm.reset();
+    this._quickAddStatusManuallySet = false;
     
     // Default values
     const today = new Date().toLocaleDateString('en-CA');
     document.getElementById('tx-date').value = dateStr || today;
     document.getElementById('tx-status').value = (dateStr || today) <= today ? 'confirmed' : 'planned';
 
-    // Populate Account select
+    // Populate Account & Member selects
     this.populateQuickAddAccounts();
+    this.populateQuickAddMembers();
 
     // Reset toggle to Expense
     const toggleExpense = document.getElementById('toggle-expense');
@@ -917,34 +972,50 @@ class ApplicationController {
     }, 150);
   }
 
+  populateQuickAddMembers() {
+    const memSelect = document.getElementById('tx-member');
+    if (!memSelect) return;
+    const members = this.app.getMemberOptions();
+    memSelect.innerHTML = members
+      .map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m === 'Casal' ? 'Casal (Compartilhado)' : m)}</option>`)
+      .join('');
+    memSelect.value = 'Casal';
+  }
+
   populateQuickAddAccounts() {
     const accSelect = document.getElementById('tx-account');
     if (!accSelect) return;
 
-    let accOptions = '';
     const sortedAccs = [...this.app.accounts]
       .filter(a => a.is_active)
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    sortedAccs.forEach(acc => {
-      accOptions += `<option value="${escapeHtml(acc.id)}">${escapeHtml(acc.name)}</option>`;
-    });
-    accSelect.innerHTML = accOptions;
+    if (sortedAccs.length === 0) {
+      accSelect.innerHTML = `<option value="">-- Clique em "+" para criar uma conta --</option>`;
+      return;
+    }
+
+    accSelect.innerHTML = sortedAccs
+      .map(acc => `<option value="${escapeHtml(acc.id)}">${escapeHtml(acc.name)}</option>`)
+      .join('');
   }
 
   populateQuickAddCategories(type) {
     const catSelect = document.getElementById('tx-category');
     if (!catSelect) return;
 
-    let catOptions = '';
     const sortedCats = [...this.app.categories]
       .filter(c => c.is_active && c.type === type)
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    sortedCats.forEach(c => {
-      catOptions += `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`;
-    });
-    catSelect.innerHTML = catOptions;
+    if (sortedCats.length === 0) {
+      catSelect.innerHTML = `<option value="">-- Clique em "+" para criar uma categoria --</option>`;
+      return;
+    }
+
+    catSelect.innerHTML = sortedCats
+      .map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`)
+      .join('');
   }
 
   updateTasksBadge() {
@@ -986,19 +1057,17 @@ class ApplicationController {
     if (!this.storage.isSupabaseConnected()) return;
 
     this.storage.setupRealtimeSync(
-      // 1. Mudanças de Banco em Tempo Real (Realtime)
+      // 1. Mudanças de Banco em Tempo Real (Realtime com filtro por fingerprint de mutação própria)
       async (payload) => {
-        // Ignora ecos de salvamentos locais imediatos do próprio usuário
-        if (Date.now() - this.storage.lastSaveTime < 1500) {
-          console.log("Realtime: Ignorando alteração gerada localmente pelo próprio usuário.");
+        if (typeof this.storage.isSelfMutation === 'function' && this.storage.isSelfMutation(payload)) {
           return;
         }
 
-        console.log("App: Alteração externa detectada no Supabase. Agendando sincronização debouncing...");
+        console.log("App: Alteração externa detectada no Supabase. Agendando sincronização...");
         if (this.syncTimeout) clearTimeout(this.syncTimeout);
         this.syncTimeout = setTimeout(() => {
           this.performDatabaseSync(false);
-        }, 300); // Janela de debounce de 300ms
+        }, 300);
       },
       // 2. Mudanças na lista de usuários online (Presence)
       (onlineUsers) => {

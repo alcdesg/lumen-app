@@ -96,6 +96,14 @@ class HistoryPage {
                        `<div class="log-detail">${changes.length > 0 ? changes.join('<br>') : 'Nenhuma alteração nos dados principais.'}</div>`;
         }
 
+        const authorRaw = txVer.created_by_user ? String(txVer.created_by_user).trim() : '';
+        const isViaMuse = authorRaw.toLowerCase().includes('(via muse)');
+        const authorBadge = authorRaw
+          ? (isViaMuse
+            ? `<span class="badge" style="background: rgba(110, 68, 255, 0.16); color: var(--accent-secondary); border: 1px solid rgba(110, 68, 255, 0.35); font-size: 10px;">✨ ${escapeHtml(authorRaw)}</span>`
+            : `<span style="font-size: 11px; color: var(--text-muted); font-family: monospace;">por ${escapeHtml(authorRaw)}</span>`)
+          : '';
+
         timelineHtml += `
           <div class="log-item">
             <div class="log-marker ${markerClass}"></div>
@@ -105,9 +113,10 @@ class HistoryPage {
                 <span class="log-time">${formattedTime}</span>
               </div>
               <div class="log-desc">
-                <div style="display:flex; align-items:center; gap:8px; margin-bottom: 6px;">
+                <div style="display:flex; align-items:center; gap:8px; margin-bottom: 6px; flex-wrap: wrap;">
                   ${typeBadge}
                   <strong style="color:var(--text-main); font-size:13px;">${safeDesc}</strong>
+                  ${authorBadge}
                 </div>
                 <p style="line-height:1.4;">${detailText}</p>
               </div>

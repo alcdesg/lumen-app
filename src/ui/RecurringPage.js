@@ -334,7 +334,7 @@ class RecurringPage {
     return `
       <!-- Series Picker & Controls -->
       <div class="section-card" style="display: flex; flex-direction: column; gap: 14px;">
-        <div style="display: grid; grid-template-columns: minmax(180px, 0.8fr) minmax(260px, 1.6fr) auto; gap: 12px; align-items: end;">
+        <div class="recurring-picker-grid">
           <div class="form-row" style="margin: 0;">
             <label for="recurring-series-search" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Filtrar Série</label>
             <input type="text" id="recurring-series-search" value="${escapeHtml(rs.searchSeries || '')}" placeholder="Ex: Nubank, Santander, Aluguel..." autocomplete="off" style="padding: 8px 10px; font-size: 12px;">
@@ -555,6 +555,12 @@ class RecurringPage {
     const isExisting = form.targetMode === 'existing' && seriesList.length > 0;
     const preview = this._buildInstallmentPreviewMarkup(app, form, seriesList);
     const canSubmitInstallment = canEdit && preview.canSubmit;
+    const memberOptions = app.getMemberOptions();
+    const missingSetupBanner = (!isExisting && (activeAccounts.length === 0 || activeCategories.length === 0))
+      ? `<div style="padding: 10px 14px; border-radius: 8px; background: var(--color-warning-bg); border: 1px solid var(--color-warning); color: var(--color-warning); font-size: 12px;">
+           ⚠️ Antes de criar uma nova série parcelada, cadastre ao menos uma conta e uma categoria em <a href="#accounts" style="color: var(--accent-secondary); text-decoration: underline; font-weight: 600;">Contas & Categorias</a>.
+         </div>`
+      : '';
 
     return `
       <div class="section-card" style="display: flex; flex-direction: column; gap: 18px;">
@@ -579,6 +585,7 @@ class RecurringPage {
               </select>
             </div>
           ` : `
+            ${missingSetupBanner}
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;">
               <div class="form-row" style="margin: 0;">
                 <label for="inst-new-desc">Descrição (ex: Nubank, Seguro)*</label>
@@ -594,21 +601,23 @@ class RecurringPage {
               <div class="form-row" style="margin: 0;">
                 <label for="inst-new-account">Conta*</label>
                 <select id="inst-new-account" required>
-                  ${activeAccounts.map(a => `<option value="${escapeHtml(a.id)}" ${a.id === form.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+                  ${activeAccounts.length === 0
+                    ? `<option value="">-- Nenhuma conta cadastrada --</option>`
+                    : activeAccounts.map(a => `<option value="${escapeHtml(a.id)}" ${a.id === form.account_id ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
                 </select>
               </div>
               <div class="form-row" style="margin: 0;">
                 <label for="inst-new-category">Categoria*</label>
                 <select id="inst-new-category" required>
-                  ${activeCategories.map(c => `<option value="${escapeHtml(c.id)}" ${c.id === form.category_id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
+                  ${activeCategories.length === 0
+                    ? `<option value="">-- Nenhuma categoria cadastrada --</option>`
+                    : activeCategories.map(c => `<option value="${escapeHtml(c.id)}" ${c.id === form.category_id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
                 </select>
               </div>
               <div class="form-row" style="margin: 0;">
                 <label for="inst-new-member">Responsável*</label>
                 <select id="inst-new-member">
-                  <option value="Casal" ${form.member === 'Casal' ? 'selected' : ''}>Casal</option>
-                  <option value="Paula" ${form.member === 'Paula' ? 'selected' : ''}>Paula</option>
-                  <option value="Alcides" ${form.member === 'Alcides' ? 'selected' : ''}>Alcides</option>
+                  ${memberOptions.map(m => `<option value="${escapeHtml(m)}" ${form.member === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('')}
                 </select>
               </div>
             </div>

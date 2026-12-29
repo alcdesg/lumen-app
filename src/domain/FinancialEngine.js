@@ -214,7 +214,7 @@ class FinancialEngine {
   /**
    * Calculates primary KPIs for the decision panel based on a 30-day projection from today.
    */
-  static calculateKPIs(dailyBalances, transactions, todayStr) {
+  static calculateKPIs(dailyBalances, transactions, todayStr, accounts = null) {
     const todayData = dailyBalances[todayStr] || { balance: 0 };
     const cashToday = this.fromCents(this.toCents(todayData.balance));
 
@@ -238,9 +238,13 @@ class FinancialEngine {
 
     const decisionMargin = lowestBalance;
 
+    const effectivePool = Array.isArray(accounts)
+      ? this.filterEffectiveTransactions(accounts, transactions)
+      : (transactions || []).filter(t => t && t.is_active !== false && !t.is_deleted);
+
     let daysToNextIncome = null;
-    const futureIncomes = (transactions || [])
-      .filter(t => t && t.is_active !== false && !t.is_deleted && t.date > todayStr && t.amount > 0)
+    const futureIncomes = effectivePool
+      .filter(t => t.date > todayStr && t.amount > 0)
       .sort((a, b) => a.date.localeCompare(b.date));
 
     if (futureIncomes.length > 0) {

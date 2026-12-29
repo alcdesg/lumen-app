@@ -1,3 +1,6 @@
-# Supabase Edge Function configuration for Lumen MCP Server
+# Supabase Edge Function configuration for Lumen
 [functions.lumen-mcp]
+verify_jwt = false
+
+[functions.admin-create-user]
 verify_jwt = false

@@ -241,7 +241,7 @@ test("LumenApp - Adicionar, Editar, Excluir e Restaurar repetidamente sem colis�
   const acc = app.addAccount({ name: 'Conta Corrente', initial_balance: 1000 });
   const cat = app.addCategory({ name: 'Mercado', type: 'expense' });
 
-  // v1
+  // v1 (confirmed) -> editing or deleting without allowConfirmed must throw!
   const tx = app.addTransaction({
     account_id: acc.id,
     category_id: cat.id,
@@ -251,14 +251,16 @@ test("LumenApp - Adicionar, Editar, Excluir e Restaurar repetidamente sem colis�
     status: 'confirmed'
   });
   expect(tx.version).toBe(1);
+  expect(() => app.updateTransaction(tx.id, { amount: -160 })).toThrow('CONFIRMADO');
+  expect(() => app.deleteTransaction(tx.id)).toThrow('CONFIRMADO');
 
-  // v2 (edit)
-  const txV2 = app.updateTransaction(tx.id, { description: 'Supermercado', amount: -180 });
+  // v2 (edit with explicit allowConfirmed: true)
+  const txV2 = app.updateTransaction(tx.id, { description: 'Supermercado', amount: -180 }, { allowConfirmed: true });
   expect(txV2.version).toBe(2);
   expect(app.getActiveTransactions().length).toBe(1);
 
-  // v3 (delete #1)
-  app.deleteTransaction(tx.id);
+  // v3 (delete #1 with allowConfirmed: true)
+  app.deleteTransaction(tx.id, { allowConfirmed: true });
   expect(app.getActiveTransactions().length).toBe(0);
 
   // v4 (restore #1)
@@ -267,11 +269,11 @@ test("LumenApp - Adicionar, Editar, Excluir e Restaurar repetidamente sem colis�
   expect(txV4.amount).toBe(-180);
 
   // v5 (edit again)
-  const txV5 = app.updateTransaction(tx.id, { amount: -210 });
+  const txV5 = app.updateTransaction(tx.id, { amount: -210 }, { allowConfirmed: true });
   expect(txV5.version).toBe(5);
 
   // v6 (delete #2)
-  app.deleteTransaction(tx.id);
+  app.deleteTransaction(tx.id, { allowConfirmed: true });
   expect(app.getActiveTransactions().length).toBe(0);
 
   // v7 (restore #2 - must pick v6, NOT v3!)
@@ -361,27 +363,38 @@ test("LumenApp - Lote de Importação CSV e Rollback Local", async () => {
   expect(app.transactions.length).toBe(4); // 2 originals (v1) + 2 soft-deleted rollbacks (v2)
 });
 
-test("Transaction - Propriedade de Responsável (Paula / Alcides / Casal)", () => {
+test("Transaction - Propriedade de Responsável Dinâmico (normaliza Paula/Alcides/Casal e aceita novos membros)", () => {
   const tx = new Transaction({
     account_id: 'a1',
     category_id: 'c1',
     description: 'Gasolina',
     amount: -100,
     date: '2026-07-10',
-    member: 'Paula'
+    member: 'paula'
   });
   expect(tx.member).toBe('Paula');
   expect(tx.validate()).toBe(true);
 
-  const badMemberTx = new Transaction({
+  const customMemberTx = new Transaction({
     account_id: 'a1',
     category_id: 'c1',
-    description: 'Gasolina',
+    description: 'Mesada',
     amount: -100,
     date: '2026-07-10',
-    member: 'Tio Joao'
+    member: 'Lucas'
   });
-  expect(() => badMemberTx.validate()).toThrow();
+  expect(customMemberTx.member).toBe('Lucas');
+  expect(customMemberTx.validate()).toBe(true);
+
+  const tooLongMemberTx = new Transaction({
+    account_id: 'a1',
+    category_id: 'c1',
+    description: 'Erro',
+    amount: -100,
+    date: '2026-07-10',
+    member: 'A'.repeat(45)
+  });
+  expect(() => tooLongMemberTx.validate()).toThrow('40 caracteres');
 });
 
 test("CsvParser - Importação com coluna de Responsável", () => {
@@ -699,6 +712,85 @@ test("Conciliação de Saldo - Compara apenas Confirmados até a data e cria Aju
   // Re-checking snapshot on 2026-07-12 must now match 745.50 exactly!
   const snapAfter = app.getAccountReconciliationSnapshot(acc.id, '2026-07-12');
   expect(snapAfter.confirmedBalance).toBe(745.5);
+});
+
+// 8. Coerência Multi-Usuário, Paridade Web x MCP e Criptografia
+test("Storage.sha256Hex - Vetor oficial FIPS 180-4 para chave MCP", async () => {
+  const hash = await Storage.sha256Hex("abc");
+  expect(hash).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("LumenApp - Paridade de RBAC, Edição de Conta/Categoria e Proteção de Cenário Arquivado/Materializado", async () => {
+  const app = new LumenApp(new MockStorage());
+  await app.init();
+
+  // RBAC parity with Postgres private.current_user_role()
+  expect(app.getUserRole('alcides@lumen.com.br')).toBe('admin');
+  expect(app.getUserRole('paula@lumen.com.br')).toBe('editor');
+  expect(app.getUserRole('paula@example.com')).toBe('viewer');
+  expect(app.getUserRole('convidado@lumen.com.br')).toBe('viewer');
+
+  // Edit account & category with normalized duplicate checks
+  const acc1 = app.addAccount({ name: 'Itaú', initial_balance: 500 });
+  const acc2 = app.addAccount({ name: 'Nubank', initial_balance: 100 });
+  app.updateAccount(acc1.id, { name: 'Itaú Principal', initial_balance: 750.5 });
+  expect(acc1.name).toBe('Itaú Principal');
+  expect(acc1.initial_balance).toBe(750.5);
+  expect(() => app.updateAccount(acc2.id, { name: 'itau principal' })).toThrow('Já existe');
+
+  const cat1 = app.addCategory({ name: 'Mercado', type: 'expense' });
+  app.updateCategory(cat1.id, { name: 'Supermercado' });
+  expect(cat1.name).toBe('Supermercado');
+
+  // Scenario archived & materialized guards
+  const sc = await app.addScenario({ name: 'Viagem' });
+  const it = await app.addScenarioItem({
+    scenario_id: sc.id,
+    type: 'expense',
+    amount: 1200,
+    description: 'Passagem',
+    date: '2029-05-10',
+    account_id: acc1.id,
+    category_id: cat1.id
+  });
+  await app.promoteScenarioItem(it.id);
+
+  // Materialized item cannot be deleted
+  let threwMatDelete = false;
+  try {
+    await app.deleteScenarioItem(it.id);
+  } catch (e) {
+    threwMatDelete = e.message.includes('promovidos');
+  }
+  expect(threwMatDelete).toBe(true);
+
+  // Archived scenario blocks item edits
+  const itDraft = await app.addScenarioItem({
+    scenario_id: sc.id,
+    type: 'expense',
+    amount: 500,
+    description: 'Hotel',
+    date: '2029-05-11'
+  });
+  await app.archiveScenario(sc.id);
+  let threwArchEdit = false;
+  try {
+    await app.updateScenarioItem(itDraft.id, { amount: 600 });
+  } catch (e) {
+    threwArchEdit = e.message.includes('arquivado');
+  }
+  expect(threwArchEdit).toBe(true);
+
+  // FinancialEngine.calculateKPIs filters inactive accounts for daysToNextIncome
+  const activeAcc = new Account({ id: 'a-act', name: 'Ativa', initial_balance: 100, is_active: true });
+  const inactiveAcc = new Account({ id: 'a-inact', name: 'Inativa', initial_balance: 100, is_active: false });
+  const txsKpi = [
+    new Transaction({ id: 'tx-inact-inc', account_id: 'a-inact', category_id: 'c-inc', description: 'Ghost', amount: 1000, date: '2026-07-15', status: 'planned' }),
+    new Transaction({ id: 'tx-act-inc', account_id: 'a-act', category_id: 'c-inc', description: 'Real', amount: 1000, date: '2026-07-20', status: 'planned' })
+  ];
+  const daily = FinancialEngine.calculateDailyBalances([activeAcc, inactiveAcc], txsKpi, '2026-07-10', '2026-08-10');
+  const kpis = FinancialEngine.calculateKPIs(daily, txsKpi, '2026-07-10', [activeAcc, inactiveAcc]);
+  expect(kpis.daysToNextIncome).toBe(10); // Ignores inactive account's 2026-07-15 income!
 });
 
 

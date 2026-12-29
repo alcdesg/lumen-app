@@ -127,10 +127,12 @@ class ScenariosPage {
 
           ${app.canEdit() ? `
             <div style="display: flex; gap: 4px;">
-              <button class="btn btn-action-icon btn-edit-scenario" data-id="${scenario.id}" title="Editar Nome/Descrição" style="background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 4px;">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
-              </button>
-              <button class="btn btn-action-icon btn-archive-scenario" data-id="${scenario.id}" title="${isArchived ? 'Desarquivar' : 'Arquivar'}" style="background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 4px;">
+              ${!isArchived ? `
+                <button class="btn btn-action-icon btn-edit-scenario" data-id="${this.escapeHtml(scenario.id)}" title="Editar Nome/Descrição" style="background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 4px;">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
+                </button>
+              ` : ''}
+              <button class="btn btn-action-icon btn-archive-scenario" data-id="${this.escapeHtml(scenario.id)}" title="${isArchived ? 'Desarquivar' : 'Arquivar'}" style="background: transparent; border: none; color: var(--text-muted); cursor: pointer; padding: 4px;">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"></polyline><rect x="1" y="3" width="22" height="5"></rect><line x1="10" y1="12" x2="14" y2="12"></line></svg>
               </button>
             </div>
@@ -148,6 +150,8 @@ class ScenariosPage {
     const totals = app.calculateScenarioTotal(scenario.id);
     const juxtaposition = app.calculateScenarioJuxtaposition(scenario.id);
     const selectedIds = new Set(state.scenariosState.selectedItemIds || []);
+    const isArchived = scenario.isArchived();
+    const canModifyScenario = app.canEdit() && !isArchived;
 
     const draftItems = items.filter(i => i.status === 'draft');
     const allDraftSelected = draftItems.length > 0 && draftItems.every(i => selectedIds.has(i.id));
@@ -161,13 +165,14 @@ class ScenariosPage {
               <a href="#scenarios" id="btn-back-to-scenarios" style="color: var(--accent-primary); text-decoration: none; font-weight: 600;">← Cenários</a>
               <span>/</span>
               <span>${this.escapeHtml(scenario.name)}</span>
+              ${isArchived ? `<span class="badge" style="background: rgba(255,255,255,0.08); color: var(--text-muted); font-size: 10px;">Arquivado (somente leitura)</span>` : ''}
             </div>
             <h2 style="font-size: 24px; font-weight: 700; color: var(--text-main); margin: 0;">${this.escapeHtml(scenario.name)}</h2>
             ${scenario.description ? `<p style="font-size: 13px; color: var(--text-muted); margin-top: 2px;">${this.escapeHtml(scenario.description)}</p>` : ''}
           </div>
 
           <div style="display: flex; gap: 10px;">
-            ${app.canEdit() ? `
+            ${canModifyScenario ? `
               <button class="btn btn-secondary" id="btn-open-add-item" style="padding: 10px 16px; font-size: 13px;">
                 <svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" fill="currentColor"/></svg>
                 Adicionar Item
@@ -210,33 +215,33 @@ class ScenariosPage {
           </div>
         </div>
 
-        <!-- PONTE 2: Barra de Ações em Lote e Filtros -->
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); border-radius: var(--border-radius-md); padding: 12px 16px;">
-          <div style="display: flex; align-items: center; gap: 12px;">
-            <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-main); cursor: pointer;">
-              <input type="checkbox" id="select-all-draft-items" ${allDraftSelected ? 'checked' : ''} ${draftItems.length === 0 ? 'disabled' : ''} style="accent-color: var(--accent-primary);">
-              Selecionar todos a promover (${draftItems.length})
-            </label>
-            ${selectedIds.size > 0 ? `
-              <span class="badge" style="background: rgba(110, 68, 255, 0.2); color: var(--accent-primary); border: 1px solid rgba(110, 68, 255, 0.4); font-size: 11px; font-weight: 600;">
-                ${selectedIds.size} selecionado(s)
-              </span>
-            ` : ''}
-          </div>
+        <!-- PONTE 2: Barra de Ações em Lote e Filtros (oculta para Leitor ou cenário arquivado) -->
+        ${canModifyScenario ? `
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); border-radius: var(--border-radius-md); padding: 12px 16px;">
+            <div style="display: flex; align-items: center; gap: 12px;">
+              <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-main); cursor: pointer;">
+                <input type="checkbox" id="select-all-draft-items" ${allDraftSelected ? 'checked' : ''} ${draftItems.length === 0 ? 'disabled' : ''} style="accent-color: var(--accent-primary);">
+                Selecionar todos a promover (${draftItems.length})
+              </label>
+              ${selectedIds.size > 0 ? `
+                <span class="badge" style="background: rgba(110, 68, 255, 0.2); color: var(--accent-primary); border: 1px solid rgba(110, 68, 255, 0.4); font-size: 11px; font-weight: 600;">
+                  ${selectedIds.size} selecionado(s)
+                </span>
+              ` : ''}
+            </div>
 
-          ${app.canEdit() ? `
-            <button class="btn btn-primary" id="btn-open-batch-promote" ${selectedIds.size === 0 ? 'disabled style="opacity: 0.5; cursor: not-allowed;"' : ''} style="font-size: 12px; padding: 8px 16px; background: var(--accent-primary);">
+            <button class="btn btn-primary" id="btn-open-batch-promote" ${selectedIds.size === 0 ? 'disabled' : ''} style="font-size: 12px; padding: 8px 16px; background: var(--accent-primary);${selectedIds.size === 0 ? ' opacity: 0.5; cursor: not-allowed;' : ''}">
               🚀 Promover Selecionados em Lote (${selectedIds.size})
             </button>
-          ` : ''}
-        </div>
+          </div>
+        ` : ''}
 
         <!-- Items Table -->
         <div class="card" style="padding: 0; overflow: hidden; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--border-radius-lg);">
           ${items.length === 0 ? `
             <div style="padding: 40px; text-align: center; color: var(--text-muted);">
               <p style="font-size: 14px; margin-bottom: 12px;">Nenhum item cadastrado neste cenário.</p>
-              ${app.canEdit() ? `<button class="btn btn-secondary" id="btn-open-add-item-empty" style="font-size: 12px;">+ Adicionar Primeiro Item</button>` : ''}
+              ${canModifyScenario ? `<button class="btn btn-secondary" id="btn-open-add-item-empty" style="font-size: 12px;">+ Adicionar Primeiro Item</button>` : ''}
             </div>
           ` : `
             <div class="table-responsive" style="overflow-x: auto;">
@@ -244,18 +249,18 @@ class ScenariosPage {
                 <thead>
                   <tr style="background: var(--bg-sidebar); border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;">
                     <th style="padding: 12px 16px; width: 40px; text-align: center;">#</th>
-                    <th style="padding: 12px 16px;">Data (Obrigatória)</th>
+                    <th style="padding: 12px 16px;">Data Prevista</th>
                     <th style="padding: 12px 16px;">Descrição</th>
                     <th style="padding: 12px 16px;">Tipo</th>
                     <th style="padding: 12px 16px;">Valor (R$)</th>
                     <th style="padding: 12px 16px;">Categoria & Conta</th>
-                    <th style="padding: 12px 16px;">Membro</th>
+                    <th style="padding: 12px 16px;">Responsável</th>
                     <th style="padding: 12px 16px;">Status</th>
                     <th style="padding: 12px 16px; text-align: right;">Ações</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${items.map(item => this.renderItemRow(app, item, selectedIds.has(item.id))).join('')}
+                  ${items.map(item => this.renderItemRow(app, item, selectedIds.has(item.id), canModifyScenario)).join('')}
                 </tbody>
               </table>
             </div>
@@ -274,7 +279,7 @@ class ScenariosPage {
         <div class="card" style="background: rgba(110, 68, 255, 0.05); border: 1px solid rgba(110, 68, 255, 0.2); border-radius: var(--border-radius-md); padding: 14px 20px; display: flex; align-items: center; gap: 12px;">
           <span style="font-size: 20px;">💡</span>
           <p style="font-size: 12px; color: var(--text-secondary); margin: 0; line-height: 1.4;">
-            <strong>Ponte 1 — Justaposição com o Caixa Projetado:</strong> Adicione itens com data para visualizar a simulação do impacto financeiro no caixa real sem contaminação.
+            <strong>Simulação sobre o Caixa Projetado:</strong> Adicione itens com data para visualizar o impacto financeiro no caixa real sem contaminação.
           </p>
         </div>
       `;
@@ -386,7 +391,7 @@ class ScenariosPage {
   /**
    * Renders a single scenario item table row.
    */
-  static renderItemRow(app, item, isSelected) {
+  static renderItemRow(app, item, isSelected, canModifyScenario = true) {
     const isMaterialized = item.isMaterialized();
     const formattedDate = item.date ? new Date(item.date + 'T12:00:00').toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' }) : 'Data ausente';
     const formattedAmount = item.amount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -398,11 +403,9 @@ class ScenariosPage {
     return `
       <tr style="border-bottom: 1px solid var(--border-color); ${isMaterialized ? 'opacity: 0.75; background: rgba(16, 185, 129, 0.03);' : ''}">
         <td style="padding: 12px 16px; text-align: center;">
-          ${!isMaterialized && app.canEdit() ? `
+          ${!isMaterialized && canModifyScenario ? `
             <input type="checkbox" class="item-checkbox" data-id="${item.id}" ${isSelected ? 'checked' : ''} style="accent-color: var(--accent-primary);">
-          ` : `
-            <span style="color: var(--color-income); font-size: 12px;">✔</span>
-          `}
+          ` : (isMaterialized ? `<span style="color: var(--color-income); font-size: 12px;">✔</span>` : `<span style="color: var(--text-muted); font-size: 11px;">•</span>`)}
         </td>
         <td style="padding: 12px 16px; font-weight: 600; color: var(--text-main); white-space: nowrap;">
           ${formattedDate}
@@ -427,8 +430,8 @@ class ScenariosPage {
         </td>
         <td style="padding: 12px 16px; white-space: nowrap;">
           ${isMaterialized ? `
-            <span class="badge" title="Item promovido! Valor e data originais congelados (${item.valor_orcado ? item.valor_orcado.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) : ''} em ${item.data_orcada || ''})" style="background: rgba(16, 185, 129, 0.2); color: var(--color-income); border: 1px solid rgba(16, 185, 129, 0.4); font-size: 11px; font-weight: 600;">
-              ✔ Promovido (Materialized)
+            <span class="badge" title="Item promovido ao fluxo real! Orçamento original congelado (${item.valor_orcado ? item.valor_orcado.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) : ''} em ${item.data_orcada ? item.data_orcada.split('-').reverse().join('/') : ''})" style="background: rgba(16, 185, 129, 0.2); color: var(--color-income); border: 1px solid rgba(16, 185, 129, 0.4); font-size: 11px; font-weight: 600;">
+              ✔ Promovido
             </span>
           ` : `
             <span class="badge" style="background: rgba(255, 255, 255, 0.08); color: var(--text-muted); border: 1px solid var(--border-color); font-size: 11px;">
@@ -437,7 +440,7 @@ class ScenariosPage {
           `}
         </td>
         <td style="padding: 12px 16px; text-align: right; white-space: nowrap;">
-          ${app.canEdit() ? `
+          ${canModifyScenario ? `
             ${!isMaterialized ? `
               <button class="btn btn-primary btn-promote-single" data-id="${item.id}" style="font-size: 11px; padding: 4px 10px; margin-right: 4px; background: var(--accent-primary);">
                 Promover
@@ -449,7 +452,7 @@ class ScenariosPage {
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
               </button>
             ` : `
-              <span style="font-size: 11px; color: var(--text-muted); font-style: italic;" title="Edição bloqueada per §6.2 ( snapshot congelado )">🔒 Congelado</span>
+              <span style="font-size: 11px; color: var(--text-muted); font-style: italic;" title="Snapshot orçado congelado após promoção ao fluxo real">🔒 Congelado</span>
             `}
           ` : ''}
         </td>
@@ -463,6 +466,13 @@ class ScenariosPage {
   static renderModals(app, state, activeScenario) {
     const categories = (app.categories || []).filter(c => c.is_active);
     const accounts = (app.accounts || []).filter(a => a.is_active);
+    const memberOptionsHtml = app.getMemberOptions()
+      .map(m => `<option value="${this.escapeHtml(m)}">${this.escapeHtml(m)}</option>`).join('');
+    const missingSetupNotice = (accounts.length === 0 || categories.length === 0)
+      ? `<div style="padding: 10px 12px; border-radius: 6px; background: var(--color-warning-bg); border: 1px solid var(--color-warning); color: var(--color-warning); font-size: 12px; margin-bottom: 12px;">
+           ⚠️ Para promover itens ao fluxo real, cadastre ao menos uma conta e uma categoria em <a href="#accounts" style="color: var(--accent-secondary); text-decoration: underline; font-weight: 600;">Contas & Categorias</a>.
+         </div>`
+      : '';
 
     return `
       <!-- Modal Criar / Editar Cenário -->
@@ -522,16 +532,14 @@ class ScenariosPage {
 
             <div class="form-row-2col">
               <div class="form-group">
-                <label for="item-date" style="font-size: 12px; font-weight: 600;">Data Estimada * (Regra §4.2)</label>
+                <label for="item-date" style="font-size: 12px; font-weight: 600;">Data Estimada *</label>
                 <input type="date" id="item-date" required style="width: 100%; padding: 10px; font-size: 13px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px;">
               </div>
 
               <div class="form-group">
                 <label for="item-member" style="font-size: 12px; font-weight: 600;">Responsável</label>
                 <select id="item-member" style="width: 100%; padding: 10px; font-size: 13px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px;">
-                  <option value="Casal">Casal</option>
-                  <option value="Paula">Paula</option>
-                  <option value="Alcides">Alcides</option>
+                  ${memberOptionsHtml}
                 </select>
               </div>
             </div>
@@ -579,8 +587,9 @@ class ScenariosPage {
           <form id="form-promote-single">
             <input type="hidden" id="promote-item-id" value="">
             
+            ${missingSetupNotice}
             <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.4; margin-bottom: 14px; background: rgba(110,68,255,0.08); padding: 10px; border-radius: 6px; border: 1px solid rgba(110,68,255,0.2);">
-              Ao confirmar, uma nova transação real será criada no seu fluxo de caixa operacional. O item do cenário passará para <strong>Promovido (Materialized)</strong> com seu valor/data congelados.
+              Ao confirmar, uma nova transação real será criada no seu fluxo de caixa operacional. O item do cenário passará para <strong>Promovido</strong> com seu valor e data orçados congelados.
             </p>
 
             <div class="form-group" style="margin-bottom: 12px;">
@@ -619,7 +628,7 @@ class ScenariosPage {
             </div>
 
             <div class="form-group" style="margin-bottom: 16px;">
-              <label for="promote-status-hint" style="font-size: 11px; font-weight: 600; color: var(--text-muted);">Status Operacional que será gerado (Regra §5.3):</label>
+              <span style="display: block; font-size: 11px; font-weight: 600; color: var(--text-muted);">Status Operacional que será gerado:</span>
               <div id="promote-status-badge" style="font-size: 12px; font-weight: 700; padding: 6px 12px; border-radius: 6px; background: var(--bg-sidebar); border: 1px solid var(--border-color); margin-top: 4px; display: inline-block;">
                 Previsto (Planejado)
               </div>
@@ -641,6 +650,7 @@ class ScenariosPage {
             <button class="modal-close" id="btn-close-promote-batch">&times;</button>
           </div>
           <form id="form-promote-batch">
+            ${missingSetupNotice}
             <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.4; margin-bottom: 14px;">
               Confirme a Conta e Categoria para os itens selecionados. Os itens sem conta/categoria pré-definidas assumirão os valores selecionados abaixo.
             </p>
@@ -658,7 +668,7 @@ class ScenariosPage {
                 <label for="batch-default-category" style="font-size: 11px; font-weight: 600;">Categoria Padrão (se não especificada)</label>
                 <select id="batch-default-category" style="width: 100%; padding: 8px; font-size: 12px; background: var(--bg-card); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px;">
                   <option value="">-- Escolher Categoria Padrão --</option>
-                  ${categories.map(c => `<option value="${c.id}">${this.escapeHtml(c.name)}</option>`).join('')}
+                  ${categories.map(c => `<option value="${c.id}">${this.escapeHtml(c.name)} (${c.type === 'income' ? 'Entrada' : 'Saída'})</option>`).join('')}
                 </select>
               </div>
             </div>
@@ -718,10 +728,11 @@ class ScenariosPage {
       };
     });
 
-    // --- Modal Criar/Editar Cenário ---
+    // --- Modal Criar/Editar Cenário (bind BOTH header and empty-state CTAs) ---
     const modalScenario = document.getElementById('modal-scenario-form');
     const formScenario = document.getElementById('form-scenario');
-    const btnOpenCreate = document.getElementById('btn-open-create-scenario') || document.getElementById('btn-open-create-scenario-empty');
+    const btnOpenCreateHeader = document.getElementById('btn-open-create-scenario');
+    const btnOpenCreateEmpty = document.getElementById('btn-open-create-scenario-empty');
     const btnCloseScenario = document.getElementById('btn-close-scenario-modal');
     const btnCancelScenario = document.getElementById('btn-cancel-scenario-modal');
 
@@ -737,9 +748,11 @@ class ScenariosPage {
 
     const closeScenarioModal = () => {
       if (modalScenario) modalScenario.classList.remove('active');
+      if (controller && typeof controller.flushPendingSyncIfIdle === 'function') controller.flushPendingSyncIfIdle();
     };
 
-    if (btnOpenCreate) btnOpenCreate.onclick = () => openScenarioModal();
+    if (btnOpenCreateHeader) btnOpenCreateHeader.onclick = () => openScenarioModal();
+    if (btnOpenCreateEmpty) btnOpenCreateEmpty.onclick = () => openScenarioModal();
     if (btnCloseScenario) btnCloseScenario.onclick = () => closeScenarioModal();
     if (btnCancelScenario) btnCancelScenario.onclick = () => closeScenarioModal();
 
@@ -804,10 +817,11 @@ class ScenariosPage {
       };
     }
 
-    // --- Modal Criar/Editar Item de Cenário ---
+    // --- Modal Criar/Editar Item de Cenário (bind BOTH header and empty-state CTAs) ---
     const modalItem = document.getElementById('modal-scenario-item-form');
     const formItem = document.getElementById('form-scenario-item');
-    const btnOpenAddItem = document.getElementById('btn-open-add-item') || document.getElementById('btn-open-add-item-empty');
+    const btnOpenAddItemHeader = document.getElementById('btn-open-add-item');
+    const btnOpenAddItemEmpty = document.getElementById('btn-open-add-item-empty');
     const btnCloseItem = document.getElementById('btn-close-item-modal');
     const btnCancelItem = document.getElementById('btn-cancel-item-modal');
 
@@ -819,7 +833,12 @@ class ScenariosPage {
       document.getElementById('item-amount').value = item ? item.amount : '';
       document.getElementById('item-description').value = item ? item.description : '';
       document.getElementById('item-date').value = item ? item.date : FinancialEngine.formatDate(new Date());
-      document.getElementById('item-member').value = item ? item.member || 'Casal' : 'Casal';
+      const memEl = document.getElementById('item-member');
+      const memVal = item ? (item.member || 'Casal') : 'Casal';
+      if (memEl && !Array.from(memEl.options).some(o => o.value === memVal)) {
+        memEl.insertAdjacentHTML('beforeend', `<option value="${this.escapeHtml(memVal)}">${this.escapeHtml(memVal)}</option>`);
+      }
+      if (memEl) memEl.value = memVal;
       document.getElementById('item-category').value = item ? item.category_id || '' : '';
       document.getElementById('item-account').value = item ? item.account_id || '' : '';
       
@@ -829,9 +848,11 @@ class ScenariosPage {
 
     const closeItemModal = () => {
       if (modalItem) modalItem.classList.remove('active');
+      if (controller && typeof controller.flushPendingSyncIfIdle === 'function') controller.flushPendingSyncIfIdle();
     };
 
-    if (btnOpenAddItem) btnOpenAddItem.onclick = () => openItemModal();
+    if (btnOpenAddItemHeader) btnOpenAddItemHeader.onclick = () => openItemModal();
+    if (btnOpenAddItemEmpty) btnOpenAddItemEmpty.onclick = () => openItemModal();
     if (btnCloseItem) btnCloseItem.onclick = () => closeItemModal();
     if (btnCancelItem) btnCancelItem.onclick = () => closeItemModal();
 
@@ -997,6 +1018,7 @@ class ScenariosPage {
 
     const closeSinglePromoteModal = () => {
       if (modalPromoteSingle) modalPromoteSingle.classList.remove('active');
+      if (controller && typeof controller.flushPendingSyncIfIdle === 'function') controller.flushPendingSyncIfIdle();
     };
 
     if (btnClosePromoteSingle) btnClosePromoteSingle.onclick = () => closeSinglePromoteModal();
@@ -1057,7 +1079,7 @@ class ScenariosPage {
           <div style="display: flex; justify-content: space-between; align-items: center; background: var(--bg-card); border: 1px solid var(--border-color); padding: 8px 12px; border-radius: 6px; font-size: 12px;">
             <div>
               <strong style="color: var(--text-main);">${this.escapeHtml(item.description)}</strong>
-              <span style="color: var(--text-muted); font-size: 11px; margin-left: 8px;">(${item.date})</span>
+              <span style="color: var(--text-muted); font-size: 11px; margin-left: 8px;">(${item.date ? item.date.split('-').reverse().join('/') : ''})</span>
             </div>
             <span style="font-weight: 700; color: ${item.type === 'expense' ? 'var(--color-expense)' : 'var(--color-income)'};">
               ${item.amount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
@@ -1071,6 +1093,7 @@ class ScenariosPage {
 
     const closeBatchPromoteModal = () => {
       if (modalPromoteBatch) modalPromoteBatch.classList.remove('active');
+      if (controller && typeof controller.flushPendingSyncIfIdle === 'function') controller.flushPendingSyncIfIdle();
     };
 
     if (btnOpenBatch) btnOpenBatch.onclick = () => openBatchPromoteModal();

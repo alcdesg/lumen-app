@@ -58,6 +58,7 @@ class CalendarPage {
     const endCalcDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}`;
     
     const activeTxs = app.getActiveTransactions();
+    const isDbEmpty = (app.accounts || []).filter(a => a.is_active).length === 0 && activeTxs.length === 0;
     const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, startCalcDate, endCalcDate);
 
     const firstDayIndex = new Date(year, month, 1).getDay(); // 0 = Sunday, 1 = Monday, etc.
@@ -81,7 +82,7 @@ class CalendarPage {
       const dayDateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       const dayData = dailyBalances[dayDateStr] || { income: 0, expense: 0, balance: 0, transactions: [] };
       
-      const intensityClass = FinancialEngine.getIntensity(dayData.balance);
+      const intensityClass = isDbEmpty ? 'neutral' : FinancialEngine.getIntensity(dayData.balance);
       const isToday = dayDateStr === todayStr;
 
       // Adaptable popover positioning classes based on cell coordinates
@@ -161,7 +162,7 @@ class CalendarPage {
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>
             </button>
           </div>
-          <div class="kpi-subtext" style="text-align:right;">Passe o mouse para ver detalhes. Clique para registrar.</div>
+          <div class="kpi-subtext" style="text-align:right;">${app.canEdit() ? 'Passe o mouse para ver detalhes. Clique para registrar.' : 'Passe o mouse ou clique em um dia para ver detalhes.'}</div>
         </div>
 
         <div class="calendar-grid">
@@ -372,6 +373,7 @@ class CalendarPage {
   static renderFortnightsView(app, state) {
     const { year } = state.calendarState;
     const activeTxs = app.getActiveTransactions();
+    const isDbEmpty = (app.accounts || []).filter(a => a.is_active).length === 0 && activeTxs.length === 0;
     const fortnights = FinancialEngine.calculateFortnightlyBalances(app.accounts, activeTxs, year);
 
     let yearIncome = 0;
@@ -423,7 +425,7 @@ class CalendarPage {
         const netSign = f.net >= 0 ? '+' : '-';
         const netClass = f.net >= 0 ? 'margin-positive' : 'margin-negative';
         const endBalClass = f.endBalance >= 0 ? 'margin-positive' : 'margin-negative';
-        const intensityClass = FinancialEngine.getIntensity(f.endBalance);
+        const intensityClass = isDbEmpty ? 'neutral' : FinancialEngine.getIntensity(f.endBalance);
 
         // Visual Proportion Bar
         const maxVal = Math.max(f.income, f.expense, 1);
@@ -592,9 +594,9 @@ class CalendarPage {
     let summaryHtml = '';
     if (summaryData) {
       const { income, expense, balance, transactions } = summaryData;
-      const fmtBalance = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(balance);
-      const fmtIncome = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(income);
-      const fmtExpense = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(expense);
+      const fmtBalance = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(balance);
+      const fmtIncome = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(income);
+      const fmtExpense = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(expense);
       const balanceClass = balance >= 0 ? 'margin-positive' : 'margin-negative';
 
       let txListHtml = '';

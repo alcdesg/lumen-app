@@ -126,13 +126,16 @@ class ImportPage {
           const sign = row.amount > 0 ? '+' : '-';
           const formattedDate = row.date.split('-').reverse().join('/');
 
+          const rowMember = row.member || 'Casal';
           let memberBadge = '';
-          if (row.member === 'Paula') {
+          if (rowMember === 'Paula') {
             memberBadge = `<span class="badge" style="background-color:hsla(320, 80%, 60%, 0.15); color:hsl(320, 80%, 75%); border:1px solid hsla(320, 80%, 60%, 0.25);">Paula</span>`;
-          } else if (row.member === 'Alcides') {
+          } else if (rowMember === 'Alcides') {
             memberBadge = `<span class="badge" style="background-color:hsla(200, 85%, 55%, 0.15); color:hsl(200, 85%, 70%); border:1px solid hsla(200, 85%, 55%, 0.25);">Alcides</span>`;
-          } else {
+          } else if (rowMember === 'Casal') {
             memberBadge = `<span class="badge" style="background-color:var(--bg-base); color:var(--text-secondary); border:1px solid var(--border-color);">Casal</span>`;
+          } else {
+            memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(rowMember)}</span>`;
           }
 
           const rowMonth = row.date.substring(0, 7);

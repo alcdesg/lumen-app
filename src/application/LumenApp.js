@@ -29,12 +29,27 @@ class LumenApp {
     this.batches = [];
     this.scenarios = [];
     this.scenarioItems = [];
-    this.settings = { couple_names: 'Paula & Alcides', user_roles: {} };
+    this.settings = { user_roles: {} };
 
     // User session & RBAC (default 'admin' in offline/test mode, 'viewer' when Supabase connected until resolved)
     this.currentUserEmail = null;
     const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
     this.userRole = isSb ? 'viewer' : 'admin';
+
+    this._resetPendingOps();
+  }
+
+  _resetPendingOps() {
+    this._pendingOps = {
+      txUpdates: [],
+      txCreations: [],
+      accountIds: new Set(),
+      categoryIds: new Set(),
+      batchIds: new Set(),
+      scenarioIds: new Set(),
+      scenarioItemIds: new Set(),
+      settingsKeys: new Set()
+    };
   }
 
   /**
@@ -52,16 +67,21 @@ class LumenApp {
     this.batches = Array.isArray(data.batches) ? data.batches : [];
     this.scenarios = (data.scenarios || []).map(s => new Scenario(s));
     this.scenarioItems = (data.scenario_items || []).map(i => new ScenarioItem(i));
-    this.settings = data.settings || { couple_names: 'Paula & Alcides', user_roles: {} };
+    this.settings = data.settings || { user_roles: {} };
+    this._resetPendingOps();
 
-    // Resolve user session & RBAC from verified Supabase session (never spoofable localStorage)
+    // Resolve user session & RBAC authoritatively from Postgres public.get_my_role()
     const isSbConnected = typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
     const isOdConnected = typeof this.storage.isOneDriveConnected === 'function' && this.storage.isOneDriveConnected();
 
     if (isSbConnected) {
       const verifiedEmail = this.storage.currentUserEmail || null;
       this.currentUserEmail = verifiedEmail;
-      this.userRole = verifiedEmail ? this.getUserRole(verifiedEmail) : 'viewer';
+      let resolvedRole = null;
+      if (verifiedEmail && typeof this.storage.fetchMyRole === 'function') {
+        resolvedRole = await this.storage.fetchMyRole();
+      }
+      this.userRole = resolvedRole || (verifiedEmail ? this.getUserRole(verifiedEmail) : 'viewer');
     } else if (isOdConnected) {
       this.currentUserEmail = null;
       this.userRole = 'admin';
@@ -114,18 +134,53 @@ class LumenApp {
       return 'admin';
     }
 
-    // 2. Explicit settings role mapping
+    // 2. Explicit settings role mapping (allowlist-normalized, exact parity with Postgres/MCP)
     const rolesMap = (this.settings && this.settings.user_roles) || {};
-    if (rolesMap[emailLower]) {
-      return rolesMap[emailLower];
+    const mapped = String(rolesMap[emailLower] || '').trim().toLowerCase();
+    if (mapped === 'admin' || mapped === 'editor' || mapped === 'viewer') {
+      return mapped;
     }
 
-    // 3. Exact default editor check for Paula (no broad substring matching)
-    if (emailLower === 'paula@lumen.com.br' || emailLower === 'paula@example.com') {
+    // 3. Exact default editor check for Paula (exact parity with Postgres private.current_user_role())
+    if (emailLower === 'paula@lumen.com.br') {
       return 'editor';
     }
 
     return 'viewer';
+  }
+
+  /**
+   * Canonical friendly display name derived from an authenticated user's email.
+   */
+  getDisplayNameForEmail(email) {
+    if (!email) return 'Convidado';
+    const lower = String(email).toLowerCase().trim();
+    if (lower === 'alcides@lumen.com.br' || lower === 'neto_gurgel@hotmail.com') return 'Alcides';
+    if (lower === 'paula@lumen.com.br') return 'Paula';
+    const local = lower.split('@')[0] || 'Usuário';
+    return local.charAt(0).toUpperCase() + local.slice(1);
+  }
+
+  /**
+   * Dynamic list of selectable responsible members (Casal, Paula, Alcides + any known users/members).
+   */
+  getMemberOptions() {
+    const seen = new Map();
+    const add = (name) => {
+      const clean = Transaction.normalizeMember(name);
+      const key = normalizeName(clean);
+      if (key && !seen.has(key)) seen.set(key, clean);
+    };
+    add('Casal');
+    add('Paula');
+    add('Alcides');
+    if (this.currentUserEmail) add(this.getDisplayNameForEmail(this.currentUserEmail));
+    Object.keys((this.settings && this.settings.user_roles) || {}).forEach(em => {
+      add(this.getDisplayNameForEmail(em));
+    });
+    (this.transactions || []).forEach(t => { if (t && t.member) add(t.member); });
+    (this.scenarioItems || []).forEach(i => { if (i && i.member) add(i.member); });
+    return Array.from(seen.values());
   }
 
   canEdit() {
@@ -146,72 +201,6 @@ class LumenApp {
     if (!this.isAdmin()) {
       throw new Error(`Permissão negada: apenas administradores podem ${actionDesc}.`);
     }
-  }
-
-  /**
-   * Intercepts critical actions with a UAC password prompt for admins.
-   */
-  requestAdminAuthorization(actionName, onSuccess) {
-    if (!this.isAdmin()) {
-      alert(`Acesso negado: A ação "${actionName}" requer permissões de Administrador.`);
-      return;
-    }
-
-    const uacModal = document.getElementById("uac-modal");
-    const uacActionName = document.getElementById("uac-action-name");
-    const uacForm = document.getElementById("uac-form");
-    const uacPasswordInput = document.getElementById("uac-password");
-    const uacCancelBtn = document.getElementById("uac-cancel-btn");
-
-    const runCallbackSafely = async () => {
-      try {
-        await onSuccess();
-      } catch (err) {
-        console.error(`Erro ao executar ação UAC "${actionName}":`, err);
-        alert("Erro ao executar operação: " + (err && err.message ? err.message : err));
-      }
-    };
-
-    if (!uacModal) {
-      const pass = prompt(`Confirmação de segurança UAC: Digite a senha mestra de administração para autorizar a ação "${actionName}":`);
-      const expected = this.settings.admin_master_password || "admin123";
-      if (pass === expected) {
-        runCallbackSafely();
-      } else if (pass !== null) {
-        alert("Acesso negado: Senha mestra incorreta.");
-      }
-      return;
-    }
-
-    uacActionName.textContent = actionName;
-    uacPasswordInput.value = "";
-    uacModal.classList.add("active");
-    uacPasswordInput.focus();
-
-    const cleanup = () => {
-      uacModal.classList.remove("active");
-      uacForm.onsubmit = null;
-      uacCancelBtn.onclick = null;
-    };
-
-    uacForm.onsubmit = (e) => {
-      e.preventDefault();
-      const typedPassword = uacPasswordInput.value;
-      const expected = this.settings.admin_master_password || "admin123";
-
-      if (typedPassword === expected) {
-        cleanup();
-        runCallbackSafely();
-      } else {
-        alert("Senha incorreta. Acesso negado pelo UAC.");
-        uacPasswordInput.value = "";
-        uacPasswordInput.focus();
-      }
-    };
-
-    uacCancelBtn.onclick = () => {
-      cleanup();
-    };
   }
 
   /**
@@ -243,13 +232,149 @@ class LumenApp {
 
   /**
    * Saves the current memory state back to persistent storage.
-   * Preserves original updated_at timestamps on untouched records and commits
-   * allAccounts/allTransactions only after persistence succeeds.
+   * In Supabase Cloud mode, executes narrow row-level upserts + ACID web_commit_transaction_batch RPC
+   * so concurrent Meta Muse / partner writes are NEVER overwritten or revived.
    */
   async save(options = {}) {
     this._requireEdit('salvar alterações');
 
-    // 1. Stage merged accounts (preserving updated_at)
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+
+    if (isSb && !options.forceFullSave) {
+      const ops = this._pendingOps;
+      if (options.syncSettings && Array.isArray(options.settingsKeys)) {
+        options.settingsKeys.forEach(k => ops.settingsKeys.add(k));
+      } else if (options.syncSettings) {
+        Object.keys(this.settings || {}).forEach(k => {
+          if (k !== 'admin_master_password') ops.settingsKeys.add(k);
+        });
+      }
+
+      try {
+        // 1. Parent entities first (accounts, categories, batches)
+        if (ops.accountIds.size > 0) {
+          const accMap = new Map(this.accounts.map(a => [a.id, a]));
+          const dirtyAccounts = [];
+          ops.accountIds.forEach(id => {
+            const acc = accMap.get(id) || this.allAccounts.find(a => a.id === id);
+            if (acc) {
+              dirtyAccounts.push({
+                id: acc.id,
+                name: acc.name,
+                initial_balance: acc.initial_balance,
+                is_active: acc.is_active,
+                allowed_emails: Array.isArray(acc.allowed_emails) ? acc.allowed_emails : [],
+                created_at: acc.created_at,
+                updated_at: acc.updated_at,
+                created_by_user: acc.created_by_user,
+                ...(acc.user_id ? { user_id: acc.user_id } : {})
+              });
+            }
+          });
+          if (dirtyAccounts.length > 0) {
+            await this.storage.upsertRows("accounts", dirtyAccounts);
+          }
+        }
+
+        if (ops.categoryIds.size > 0) {
+          const dirtyCategories = this.categories
+            .filter(c => ops.categoryIds.has(c.id))
+            .map(c => ({
+              id: c.id,
+              name: c.name,
+              type: c.type,
+              is_active: c.is_active,
+              created_by_user: c.created_by_user,
+              ...(c.user_id ? { user_id: c.user_id } : {})
+            }));
+          if (dirtyCategories.length > 0) {
+            await this.storage.upsertRows("categories", dirtyCategories);
+          }
+        }
+
+        // 2. ACID append-only transaction batch via Postgres RPC (FOR UPDATE + expected_version)
+        // Executed BEFORE persisting batches so a conflict NEVER leaves an orphaned active CSV batch!
+        if (ops.txUpdates.length > 0 || ops.txCreations.length > 0) {
+          await this.storage.commitTransactionBatch(ops.txUpdates, ops.txCreations);
+        }
+
+        if (ops.batchIds.size > 0) {
+          const dirtyBatches = this.batches.filter(b => ops.batchIds.has(b.id));
+          if (dirtyBatches.length > 0) {
+            await this.storage.upsertRows("batches", dirtyBatches);
+          }
+        }
+
+        // 3. Scenarios & Scenario Items (narrow dirty rows only)
+        if (ops.scenarioIds.size > 0) {
+          const dirtyScenarios = this.scenarios
+            .filter(s => ops.scenarioIds.has(s.id))
+            .map(s => ({
+              id: s.id,
+              name: s.name,
+              description: s.description,
+              created_at: s.created_at,
+              updated_at: s.updated_at,
+              archived_at: s.archived_at,
+              created_by_user: s.created_by_user,
+              ...(s.user_id ? { user_id: s.user_id } : {})
+            }));
+          if (dirtyScenarios.length > 0) {
+            await this.storage.upsertRows("scenarios", dirtyScenarios, true);
+          }
+        }
+
+        if (ops.scenarioItemIds.size > 0) {
+          const dirtyItems = this.scenarioItems
+            .filter(i => ops.scenarioItemIds.has(i.id))
+            .map(i => ({
+              id: i.id,
+              scenario_id: i.scenario_id,
+              type: i.type,
+              amount: i.amount,
+              description: i.description,
+              date: i.date,
+              category_id: i.category_id,
+              account_id: i.account_id,
+              member: i.member,
+              status: i.status,
+              materialized_transaction_id: i.materialized_transaction_id,
+              valor_orcado: i.valor_orcado,
+              data_orcada: i.data_orcada,
+              created_at: i.created_at,
+              updated_at: i.updated_at,
+              created_by_user: i.created_by_user,
+              ...(i.user_id ? { user_id: i.user_id } : {})
+            }));
+          if (dirtyItems.length > 0) {
+            await this.storage.upsertRows("scenario_items", dirtyItems, true);
+          }
+        }
+
+        // 4. Settings keys
+        if (ops.settingsKeys.size > 0) {
+          await this.storage.saveSettingsKeys(
+            this.settings,
+            Array.from(ops.settingsKeys),
+            this.isAdmin()
+          );
+        }
+
+        this._resetPendingOps();
+        // Refresh cleanly from Postgres so server timestamps/versions/concurrent edits stay 100% authoritative
+        await this.init();
+        return;
+      } catch (err) {
+        // On conflict or any server rejection, roll back optimistic RAM state by reloading from DB
+        this._resetPendingOps();
+        try {
+          await this.init();
+        } catch (_) { /* ignore reload failure */ }
+        throw err;
+      }
+    }
+
+    // Offline / OneDrive / Demo / MockStorage mode (or explicit Admin JSON full import)
     const activeAccMap = new Map(this.accounts.map(a => [a.id, a]));
     const mergedAccounts = (this.allAccounts || []).map(rawA => {
       if (activeAccMap.has(rawA.id)) {
@@ -282,7 +407,6 @@ class LumenApp {
       }
     });
 
-    // 2. Stage merged transactions (preserving original updated_at timestamps!)
     const activeTxMap = new Map(this.transactions.map(t => [`${t.id}-${t.version}`, t]));
     const mergedTransactions = (this.allTransactions || []).map(rawT => {
       const key = `${rawT.id}-${rawT.version}`;
@@ -300,7 +424,6 @@ class LumenApp {
       }
     });
 
-    // Persist FIRST before committing merged arrays in memory
     if (this.storage) {
       await this.storage.saveData({
         accounts: mergedAccounts,
@@ -315,24 +438,23 @@ class LumenApp {
       });
     }
 
+    this._resetPendingOps();
     this.allAccounts = mergedAccounts;
     this.allTransactions = mergedTransactions;
     this.filterVisibleData();
-  }
-
-  /**
-   * Updates the couple names in settings
-   */
-  async updateCoupleNames(names) {
-    this._requireEdit('alterar o nome do casal');
-    this.settings.couple_names = names ? names.trim() : "Paula & Alcides";
-    await this.save({ syncSettings: true });
   }
 
   // --- Account Management ---
 
   addAccount({ name, initial_balance, allowed_emails = [] }) {
     this._requireEdit('criar contas');
+    const cleanAllowed = Array.isArray(allowed_emails)
+      ? allowed_emails.map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (cleanAllowed.length > 0 && !this.isAdmin()) {
+      throw new Error('Permissão negada: apenas administradores podem restringir a privacidade de contas.');
+    }
+
     const normName = normalizeName(name);
     const existing = this.allAccounts.find(a => normalizeName(a.name) === normName && a.is_active) ||
                      this.accounts.find(a => normalizeName(a.name) === normName && a.is_active);
@@ -344,10 +466,48 @@ class LumenApp {
       name,
       initial_balance,
       created_by_user: this.currentUserEmail,
-      allowed_emails
+      allowed_emails: cleanAllowed
     });
     account.validate();
     this.accounts.push(account);
+    this._pendingOps.accountIds.add(account.id);
+    return account;
+  }
+
+  updateAccount(id, { name, initial_balance, allowed_emails } = {}) {
+    this._requireEdit('editar contas');
+    const account = this.accounts.find(a => a.id === id && a.is_active);
+    if (!account) throw new Error("Conta ativa não encontrada.");
+
+    if (allowed_emails !== undefined) {
+      this._requireAdmin('alterar restrição de privacidade de contas');
+    }
+
+    const nextName = name !== undefined ? String(name).trim() : account.name;
+    if (!nextName) throw new Error("O nome da conta é obrigatório.");
+
+    const normName = normalizeName(nextName);
+    const dup = this.allAccounts.find(a => a.id !== id && a.is_active && normalizeName(a.name) === normName) ||
+                this.accounts.find(a => a.id !== id && a.is_active && normalizeName(a.name) === normName);
+    if (dup) {
+      throw new Error(`Já existe outra conta ativa com o nome "${nextName}".`);
+    }
+
+    const nextBalance = initial_balance !== undefined ? Number(initial_balance) : account.initial_balance;
+    if (!Number.isFinite(nextBalance)) {
+      throw new Error("O saldo inicial deve ser um número válido.");
+    }
+
+    account.name = nextName;
+    account.initial_balance = Math.round(nextBalance * 100) / 100;
+    if (allowed_emails !== undefined) {
+      account.allowed_emails = Array.isArray(allowed_emails)
+        ? allowed_emails.map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+    }
+    account.updated_at = new Date().toISOString();
+    account.validate();
+    this._pendingOps.accountIds.add(account.id);
     return account;
   }
 
@@ -371,6 +531,7 @@ class LumenApp {
 
     account.is_active = false;
     account.updated_at = new Date().toISOString();
+    this._pendingOps.accountIds.add(account.id);
   }
 
   // --- Category Management ---
@@ -388,6 +549,29 @@ class LumenApp {
     const category = new Category({ name, type, created_by_user: this.currentUserEmail });
     category.validate();
     this.categories.push(category);
+    this._pendingOps.categoryIds.add(category.id);
+    return category;
+  }
+
+  updateCategory(id, { name } = {}) {
+    this._requireEdit('editar categorias');
+    const category = this.categories.find(c => c.id === id && c.is_active);
+    if (!category) throw new Error("Categoria ativa não encontrada.");
+
+    const nextName = name !== undefined ? String(name).trim() : category.name;
+    if (!nextName) throw new Error("O nome da categoria é obrigatório.");
+
+    const normName = normalizeName(nextName);
+    const dup = this.categories.find(
+      c => c.id !== id && c.is_active && c.type === category.type && normalizeName(c.name) === normName
+    );
+    if (dup) {
+      throw new Error(`Já existe outra categoria ativa "${nextName}" do mesmo tipo.`);
+    }
+
+    category.name = nextName;
+    category.validate();
+    this._pendingOps.categoryIds.add(category.id);
     return category;
   }
 
@@ -410,6 +594,7 @@ class LumenApp {
     }
 
     category.is_active = false;
+    this._pendingOps.categoryIds.add(category.id);
   }
 
   // --- Transaction Operations (Versioned) ---
@@ -452,24 +637,48 @@ class LumenApp {
     this._validateAmountMatchesCategory(tx.amount, cat);
 
     this.transactions.push(tx);
+    this._pendingOps.txCreations.push({
+      id: tx.id,
+      account_id: tx.account_id,
+      category_id: tx.category_id,
+      description: tx.description,
+      amount: tx.amount,
+      date: tx.date,
+      status: tx.status,
+      member: tx.member,
+      parent_id: tx.parent_id,
+      import_batch_id: tx.import_batch_id,
+      created_at: tx.created_at
+    });
     return tx;
   }
 
   /**
    * Updates an existing transaction by creating a new version.
+   * Mirrors MCP protection: rejects edits to 'confirmed' transactions unless allowConfirmed: true.
    */
-  updateTransaction(id, updatedFields) {
+  updateTransaction(id, updatedFields, options = {}) {
     this._requireEdit('editar lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação ativa não encontrada para edição.");
     }
 
-    const targetAccountId = updatedFields.account_id !== undefined ? updatedFields.account_id : activeTx.account_id;
-    const targetCategoryId = updatedFields.category_id !== undefined ? updatedFields.category_id : activeTx.category_id;
+    const allowConfirmed = Boolean(options.allowConfirmed || (updatedFields && updatedFields.allowConfirmed));
+    if (activeTx.status === 'confirmed' && !allowConfirmed) {
+      throw new Error(
+        `O lançamento "${activeTx.description}" (${activeTx.date}) já está CONFIRMADO (realizado) e exige desbloqueio explícito para edição.`
+      );
+    }
 
-    const accountChanged = updatedFields.account_id !== undefined && updatedFields.account_id !== activeTx.account_id;
-    const categoryChanged = updatedFields.category_id !== undefined && updatedFields.category_id !== activeTx.category_id;
+    const cleanFields = { ...(updatedFields || {}) };
+    delete cleanFields.allowConfirmed;
+
+    const targetAccountId = cleanFields.account_id !== undefined ? cleanFields.account_id : activeTx.account_id;
+    const targetCategoryId = cleanFields.category_id !== undefined ? cleanFields.category_id : activeTx.category_id;
+
+    const accountChanged = cleanFields.account_id !== undefined && cleanFields.account_id !== activeTx.account_id;
+    const categoryChanged = cleanFields.category_id !== undefined && cleanFields.category_id !== activeTx.category_id;
 
     if (accountChanged) {
       const acc = this.accounts.find(a => a.id === targetAccountId && a.is_active);
@@ -483,7 +692,7 @@ class LumenApp {
 
     const nowIso = new Date().toISOString();
     const newVersionTx = activeTx.createNewVersion({
-      ...updatedFields,
+      ...cleanFields,
       updated_at: nowIso,
       created_by_user: this.currentUserEmail
     });
@@ -500,17 +709,38 @@ class LumenApp {
     activeTx.updated_at = nowIso;
 
     this.transactions.push(newVersionTx);
+    this._pendingOps.txUpdates.push({
+      id: activeTx.id,
+      expected_version: activeTx.version,
+      allow_confirmed: allowConfirmed,
+      account_id: newVersionTx.account_id,
+      category_id: newVersionTx.category_id,
+      description: newVersionTx.description,
+      amount: newVersionTx.amount,
+      date: newVersionTx.date,
+      status: newVersionTx.status,
+      member: newVersionTx.member,
+      import_batch_id: newVersionTx.import_batch_id
+    });
     return newVersionTx;
   }
 
   /**
    * Soft-deletes a transaction, creating a deleted version while deactivating the old one.
+   * Mirrors MCP protection: rejects deletion of 'confirmed' transactions unless allowConfirmed: true.
    */
-  deleteTransaction(id) {
+  deleteTransaction(id, options = {}) {
     this._requireEdit('excluir lançamentos');
     const activeTx = this.getActiveTransaction(id);
     if (!activeTx) {
       throw new Error("Transação ativa não encontrada para exclusão.");
+    }
+
+    const allowConfirmed = Boolean(options && options.allowConfirmed);
+    if (activeTx.status === 'confirmed' && !allowConfirmed) {
+      throw new Error(
+        `O lançamento "${activeTx.description}" (${activeTx.date}) já está CONFIRMADO (realizado) e exige confirmação explícita para enviar à lixeira.`
+      );
     }
 
     const nowIso = new Date().toISOString();
@@ -526,6 +756,13 @@ class LumenApp {
     activeTx.updated_at = nowIso;
 
     this.transactions.push(deletedTx);
+    this._pendingOps.txUpdates.push({
+      id: activeTx.id,
+      expected_version: activeTx.version,
+      allow_confirmed: allowConfirmed,
+      is_deleted: true,
+      is_active: false
+    });
     return deletedTx;
   }
 
@@ -569,6 +806,13 @@ class LumenApp {
     deletedTx.updated_at = nowIso;
 
     this.transactions.push(restoredTx);
+    this._pendingOps.txUpdates.push({
+      id: deletedTx.id,
+      expected_version: deletedTx.version,
+      is_restore: true,
+      is_deleted: false,
+      is_active: true
+    });
     return restoredTx;
   }
 
@@ -646,6 +890,7 @@ class LumenApp {
       if (t.account_id !== acc.id) return false;
       if (t.category_id !== cat.id) return false;
       if (alreadyMatchedPlannedIds.includes(t.id)) return false;
+      if (row.member && t.member && normalizeName(row.member) !== normalizeName(t.member)) return false;
 
       if (rowMonth !== t.date.substring(0, 7)) return false;
 
@@ -732,12 +977,26 @@ class LumenApp {
     const newVersionTx = activeTx.createNewVersion(updatedFields);
     newVersionTx.validate();
 
+    const targetCat = this.categories.find(c => c.id === activeTx.category_id);
+    if (targetCat && Math.sign(newVersionTx.amount) !== Math.sign(activeTx.amount)) {
+      this._validateAmountMatchesCategory(newVersionTx.amount, targetCat);
+    }
+
     // Inactivate old version without overwriting original created_by_user
     activeTx.is_active = false;
     activeTx.replaced_by_version = newVersionTx.version;
     activeTx.updated_at = nowIso;
 
     this.transactions.push(newVersionTx);
+    this._pendingOps.txUpdates.push({
+      id: activeTx.id,
+      expected_version: activeTx.version,
+      status: newVersionTx.status,
+      amount: newVersionTx.amount,
+      date: newVersionTx.date,
+      description: newVersionTx.description,
+      import_batch_id: newVersionTx.import_batch_id
+    });
     return newVersionTx;
   }
 
@@ -760,7 +1019,7 @@ class LumenApp {
     if (duplicateBatch) {
       return {
         success: false,
-        errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba de auditoria.`]
+        errors: [`O arquivo "${filename}" já foi importado anteriormente e está ativo. Para importá-lo novamente, reverta o lote anterior na aba Importar CSV.`]
       };
     }
 
@@ -887,11 +1146,31 @@ class LumenApp {
 
     // Commit staged entities atomically
     this.accounts.push(...stagedAccounts);
+    stagedAccounts.forEach(a => this._pendingOps.accountIds.add(a.id));
+
     this.categories.push(...stagedCategories);
+    stagedCategories.forEach(c => this._pendingOps.categoryIds.add(c.id));
+
     for (const rec of stagedReconciles) {
       this.reconcileTransaction(rec.id, rec.fields);
     }
+
     this.transactions.push(...stagedNewTxs);
+    stagedNewTxs.forEach(tx => {
+      this._pendingOps.txCreations.push({
+        id: tx.id,
+        account_id: tx.account_id,
+        category_id: tx.category_id,
+        description: tx.description,
+        amount: tx.amount,
+        date: tx.date,
+        status: tx.status,
+        member: tx.member,
+        parent_id: tx.parent_id,
+        import_batch_id: tx.import_batch_id,
+        created_at: tx.created_at
+      });
+    });
 
     const batch = {
       id: batchId,
@@ -902,6 +1181,7 @@ class LumenApp {
       created_by_user: this.currentUserEmail
     };
     this.batches.push(batch);
+    this._pendingOps.batchIds.add(batch.id);
 
     await this.save();
 
@@ -1134,6 +1414,7 @@ class LumenApp {
     });
     scenario.validate();
     this.scenarios.push(scenario);
+    this._pendingOps.scenarioIds.add(scenario.id);
     await this.save();
     return scenario;
   }
@@ -1142,10 +1423,15 @@ class LumenApp {
     this._requireEdit('editar cenários');
     const scenario = this.getScenarioById(id);
     if (!scenario) throw new Error("Cenário não encontrado.");
-    if (name !== undefined) scenario.name = name.trim();
-    if (description !== undefined) scenario.description = description.trim();
-    scenario.updated_at = new Date().toISOString();
-    scenario.validate();
+    const candidate = new Scenario({
+      ...scenario,
+      name: name !== undefined ? name : scenario.name,
+      description: description !== undefined ? description : scenario.description,
+      updated_at: new Date().toISOString()
+    });
+    candidate.validate();
+    Object.assign(scenario, candidate);
+    this._pendingOps.scenarioIds.add(scenario.id);
     await this.save();
     return scenario;
   }
@@ -1156,6 +1442,7 @@ class LumenApp {
     if (!scenario) throw new Error("Cenário não encontrado.");
     scenario.archived_at = new Date().toISOString();
     scenario.updated_at = new Date().toISOString();
+    this._pendingOps.scenarioIds.add(scenario.id);
     await this.save();
     return scenario;
   }
@@ -1166,18 +1453,36 @@ class LumenApp {
     if (!scenario) throw new Error("Cenário não encontrado.");
     scenario.archived_at = null;
     scenario.updated_at = new Date().toISOString();
+    this._pendingOps.scenarioIds.add(scenario.id);
     await this.save();
     return scenario;
   }
 
   async deleteScenario(id) {
     this._requireEdit('excluir cenários');
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
     if (this.storage && typeof this.storage.deleteScenario === 'function') {
       await this.storage.deleteScenario(id);
     }
     this.scenarios = this.scenarios.filter(s => s.id !== id);
     this.scenarioItems = this.scenarioItems.filter(i => i.scenario_id !== id);
-    await this.save();
+    if (!isSb) {
+      await this.save();
+    }
+  }
+
+  _validateScenarioItemRefs(item) {
+    if (item.account_id) {
+      const acc = this.accounts.find(a => a.id === item.account_id && a.is_active);
+      if (!acc) throw new Error("A conta selecionada para o item é inválida ou inativa.");
+    }
+    if (item.category_id) {
+      const cat = this.categories.find(c => c.id === item.category_id && c.is_active);
+      if (!cat) throw new Error("A categoria selecionada para o item é inválida ou inativa.");
+      if (cat.type !== item.type) {
+        throw new Error(`A categoria "${cat.name}" (${cat.type}) é incompatível com o tipo "${item.type}".`);
+      }
+    }
   }
 
   async addScenarioItem(itemData) {
@@ -1191,7 +1496,9 @@ class LumenApp {
       created_by_user: this.currentUserEmail
     });
     item.validate();
+    this._validateScenarioItemRefs(item);
     this.scenarioItems.push(item);
+    this._pendingOps.scenarioItemIds.add(item.id);
     await this.save();
     return item;
   }
@@ -1201,8 +1508,12 @@ class LumenApp {
     const item = this.scenarioItems.find(i => i.id === id);
     if (!item) throw new Error("Item do cenário não encontrado.");
 
+    const parentScenario = this.getScenarioById(item.scenario_id);
+    if (parentScenario && parentScenario.archived_at) {
+      throw new Error("Não é possível editar itens de um cenário arquivado.");
+    }
     if (item.status === 'materialized') {
-      throw new Error("Itens promovidos (materialized) não podem ter seus valores/datas alterados.");
+      throw new Error("Itens já promovidos ao fluxo real não podem ser alterados.");
     }
 
     const candidate = new ScenarioItem({
@@ -1217,19 +1528,53 @@ class LumenApp {
       updated_at: new Date().toISOString()
     });
     candidate.validate();
+    this._validateScenarioItemRefs(candidate);
+
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    if (isSb && typeof this.storage.updateDraftScenarioItem === 'function') {
+      try {
+        await this.storage.updateDraftScenarioItem(candidate);
+        await this.init();
+        return this.scenarioItems.find(i => i.id === id) || candidate;
+      } catch (err) {
+        try { await this.init(); } catch (_) {}
+        throw err;
+      }
+    }
 
     Object.assign(item, candidate);
+    this._pendingOps.scenarioItemIds.add(item.id);
     await this.save();
     return item;
   }
 
   async deleteScenarioItem(id) {
     this._requireEdit('excluir itens de cenário');
+    const item = this.scenarioItems.find(i => i.id === id);
+    if (!item) throw new Error("Item do cenário não encontrado.");
+    const parentScenario = this.getScenarioById(item.scenario_id);
+    if (parentScenario && parentScenario.archived_at) {
+      throw new Error("Não é possível excluir itens de um cenário arquivado.");
+    }
+    if (item.status === 'materialized') {
+      throw new Error("Itens já promovidos ao fluxo real não podem ser excluídos do cenário.");
+    }
+
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
     if (this.storage && typeof this.storage.deleteScenarioItem === 'function') {
-      await this.storage.deleteScenarioItem(id);
+      try {
+        await this.storage.deleteScenarioItem(id);
+      } catch (err) {
+        if (isSb) {
+          try { await this.init(); } catch (_) {}
+        }
+        throw err;
+      }
     }
     this.scenarioItems = this.scenarioItems.filter(i => i.id !== id);
-    await this.save();
+    if (!isSb) {
+      await this.save();
+    }
   }
 
   /**
@@ -1290,13 +1635,38 @@ class LumenApp {
   }
 
   /**
-   * Ponte 2: Promove um único item de cenário para uma transação operacional real.
+   * Ponte 2: Promove um único item de cenário para uma transação operacional real (ACID no Supabase).
    */
   async promoteScenarioItem(itemId, overrides = {}) {
     this._requireEdit('promover itens de cenário');
     const item = this.scenarioItems.find(i => i.id === itemId);
     const todayStr = FinancialEngine.formatDate(new Date());
     const { tx } = this._prepareScenarioPromotion(item, overrides, todayStr);
+
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    if (isSb && typeof this.storage.promoteScenarioItemsRpc === 'function') {
+      try {
+        await this.storage.promoteScenarioItemsRpc(item.scenario_id, [{
+          item_id: item.id,
+          tx_id: tx.id,
+          account_id: tx.account_id,
+          category_id: tx.category_id,
+          tx_status: tx.status,
+          member: tx.member,
+          final_amount: Math.abs(tx.amount),
+          final_date: tx.date,
+          final_description: tx.description
+        }]);
+        await this.init();
+        return {
+          transaction: this.getActiveTransaction(tx.id) || tx,
+          item: this.scenarioItems.find(i => i.id === item.id) || item
+        };
+      } catch (err) {
+        try { await this.init(); } catch (_) {}
+        throw err;
+      }
+    }
 
     const nowIso = new Date().toISOString();
     this.transactions.push(tx);
@@ -1305,6 +1675,8 @@ class LumenApp {
     item.materialized_transaction_id = tx.id;
     item.valor_orcado = item.amount;
     item.data_orcada = item.date;
+    item.account_id = tx.account_id;
+    item.category_id = tx.category_id;
     item.updated_at = nowIso;
 
     await this.save();
@@ -1312,23 +1684,59 @@ class LumenApp {
   }
 
   /**
-   * Atomically validates and promotes multiple scenario items in batch.
+   * Atomically validates and promotes multiple scenario items in batch (ACID RPC in Supabase mode).
    */
   async promoteScenarioItemsBatch(itemPromotions) {
     this._requireEdit('promover itens de cenário em lote');
     const todayStr = FinancialEngine.formatDate(new Date());
     const staged = [];
 
-    // 1. Validate ALL items before mutating any in-memory collection
+    // 1. Validate ALL items before mutating any in-memory collection (deduplicated & same scenario)
+    const seenItemIds = new Set();
+    let batchScenarioId = null;
     for (const promo of itemPromotions) {
+      if (!promo || !promo.itemId || seenItemIds.has(promo.itemId)) continue;
+      seenItemIds.add(promo.itemId);
       const item = this.scenarioItems.find(i => i.id === promo.itemId);
       if (!item || item.status === 'materialized') continue;
+      if (batchScenarioId === null) {
+        batchScenarioId = item.scenario_id;
+      } else if (item.scenario_id !== batchScenarioId) {
+        throw new Error("Todos os itens da promoção em lote devem pertencer ao mesmo cenário.");
+      }
       staged.push(this._prepareScenarioPromotion(item, promo, todayStr));
     }
 
     if (staged.length === 0) return [];
 
-    // 2. Commit all validated items together
+    const isSb = this.storage && typeof this.storage.isSupabaseConnected === 'function' && this.storage.isSupabaseConnected();
+    if (isSb && typeof this.storage.promoteScenarioItemsRpc === 'function') {
+      const scenarioId = staged[0].item.scenario_id;
+      const rpcItems = staged.map(({ item, tx }) => ({
+        item_id: item.id,
+        tx_id: tx.id,
+        account_id: tx.account_id,
+        category_id: tx.category_id,
+        tx_status: tx.status,
+        member: tx.member,
+        final_amount: Math.abs(tx.amount),
+        final_date: tx.date,
+        final_description: tx.description
+      }));
+      try {
+        await this.storage.promoteScenarioItemsRpc(scenarioId, rpcItems);
+        await this.init();
+        return staged.map(({ item, tx }) => ({
+          transaction: this.getActiveTransaction(tx.id) || tx,
+          item: this.scenarioItems.find(i => i.id === item.id) || item
+        }));
+      } catch (err) {
+        try { await this.init(); } catch (_) {}
+        throw err;
+      }
+    }
+
+    // 2. Offline / MockStorage commit
     const nowIso = new Date().toISOString();
     const promotedResults = [];
     for (const { item, tx } of staged) {
@@ -1337,6 +1745,8 @@ class LumenApp {
       item.materialized_transaction_id = tx.id;
       item.valor_orcado = item.amount;
       item.data_orcada = item.date;
+      item.account_id = tx.account_id;
+      item.category_id = tx.category_id;
       item.updated_at = nowIso;
       promotedResults.push({ transaction: tx, item });
     }
@@ -1471,9 +1881,14 @@ class LumenApp {
       return { updatedCount: 0, createdCount: 0 };
     }
 
-    // 1. Validate ALL updates before mutating state
+    // 1. Validate ALL updates before mutating state (rejecting duplicate txIds)
+    const seenUpdateIds = new Set();
     const stagedUpdates = [];
     for (const upd of updates) {
+      if (seenUpdateIds.has(upd.txId)) {
+        throw new Error(`Transação duplicada no lote: ${upd.txId}.`);
+      }
+      seenUpdateIds.add(upd.txId);
       const activeTx = this.getActiveTransaction(upd.txId);
       if (!activeTx) {
         throw new Error(`Transação ${upd.txId} não encontrada ou inativa.`);
@@ -1496,7 +1911,12 @@ class LumenApp {
         this._validateAmountMatchesCategory(nextAmount, cat);
       }
 
-      stagedUpdates.push({ txId: upd.txId, amount: nextAmount, date: nextDate });
+      stagedUpdates.push({
+        txId: upd.txId,
+        amount: nextAmount,
+        date: nextDate,
+        allowConfirmed: Boolean(upd.allowConfirmed)
+      });
     }
 
     // 2. Validate ALL new creations before mutating state
@@ -1524,12 +1944,25 @@ class LumenApp {
       stagedCreations.push(candidate);
     }
 
-    // 3. Commit mutations in memory and persist in ONE single save()
+    // 3. Commit mutations in memory and persist in ONE single ACID save()
     for (const upd of stagedUpdates) {
-      this.updateTransaction(upd.txId, { amount: upd.amount, date: upd.date });
+      this.updateTransaction(upd.txId, { amount: upd.amount, date: upd.date }, { allowConfirmed: upd.allowConfirmed });
     }
     for (const tx of stagedCreations) {
       this.transactions.push(tx);
+      this._pendingOps.txCreations.push({
+        id: tx.id,
+        account_id: tx.account_id,
+        category_id: tx.category_id,
+        description: tx.description,
+        amount: tx.amount,
+        date: tx.date,
+        status: tx.status,
+        member: tx.member,
+        parent_id: tx.parent_id,
+        import_batch_id: tx.import_batch_id,
+        created_at: tx.created_at
+      });
     }
 
     await this.save();

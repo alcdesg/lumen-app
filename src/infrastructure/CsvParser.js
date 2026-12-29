@@ -98,11 +98,11 @@ class CsvParser {
       const category = rawCat.trim().replace(/\s+/g, ' ');
       const account = rawAcc.trim().replace(/\s+/g, ' ');
 
-      // 4. Normalize Member (accent-insensitive)
+      // 4. Normalize Member (accent-insensitive, supports any family member 1..40 chars)
       let finalMember = 'Casal';
       if (rawMember && rawMember.trim()) {
-        const cleanMember = rawMember
-          .trim()
+        const trimmedMember = rawMember.trim().replace(/\s+/g, ' ');
+        const cleanMember = trimmedMember
           .toLowerCase()
           .normalize("NFD")
           .replace(/[\u0300-\u036f]/g, "");
@@ -113,8 +113,10 @@ class CsvParser {
           finalMember = 'Alcides';
         } else if (cleanMember === 'casal' || cleanMember === 'compartilhado') {
           finalMember = 'Casal';
+        } else if (trimmedMember.length <= 40) {
+          finalMember = trimmedMember;
         } else {
-          errors.push(`Linha ${rowNum}: Responsável inválido "${rawMember}". Responsáveis aceitos: Paula, Alcides, Casal.`);
+          errors.push(`Linha ${rowNum}: Responsável "${rawMember}" excede o limite de 40 caracteres.`);
           continue;
         }
       }

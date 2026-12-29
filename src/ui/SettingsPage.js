@@ -1,22 +1,24 @@
 class SettingsPage {
   static render(app, state) {
     try {
-      const activeUser = sessionStorage.getItem("lumen_active_user") || "Casal";
-      
-      // Load individual user theme preferences (defaulting to dark)
-      const themePaula = localStorage.getItem("lumen_theme_Paula") || "dark";
-      const themeAlcides = localStorage.getItem("lumen_theme_Alcides") || "dark";
-      const themeCasal = localStorage.getItem("lumen_theme_Casal") || "dark";
-
       const isSbConnected = app.storage.isSupabaseConnected();
       const sbUrl = app.storage._clientUrl || localStorage.getItem("lumen_supabase_url") || (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_URL) || "";
       const sbKey = app.storage._clientKey || localStorage.getItem("lumen_supabase_key") || (window.LUMEN_CONFIG && window.LUMEN_CONFIG.SUPABASE_KEY) || "";
-      const sbEmail = app.storage.currentUserEmail || localStorage.getItem("lumen_supabase_email") || "";
+      const sbEmail = app.storage.currentUserEmail || "";
+      const displayName = isSbConnected
+        ? app.getDisplayNameForEmail(sbEmail)
+        : (app.storage.isOneDriveConnected() ? "Modo Local" : "Visitante Demo");
+      const currentTheme = document.body.classList.contains("light-theme") ? "light" : "dark";
       const isAdmin = app.isAdmin();
       const mcpEndpointUrl = isSbConnected ? app.storage.getMcpEndpointUrl() : "";
       const roleLabelUser = app.userRole === 'admin'
         ? 'Administrador (acesso completo)'
         : (app.userRole === 'editor' ? 'Editor (leitura e edição)' : 'Leitor (somente consulta)');
+      const roleBadgeStyle = app.userRole === 'admin'
+        ? 'background: var(--color-income-bg); color: var(--color-income);'
+        : (app.userRole === 'editor'
+          ? 'background: var(--color-warning-bg); color: var(--color-warning);'
+          : 'background: rgba(255,255,255,0.06); color: var(--text-secondary);');
 
       const allMcpTokens = Array.isArray(state.mcpTokens) ? state.mcpTokens : [];
       const currentAuthUserId = state.mcpCurrentUserId || null;
@@ -31,111 +33,84 @@ class SettingsPage {
       const revealedToken = state.mcpNewTokenReveal || null;
 
       return `
-        <div class="settings-container animate-fade-in" style="display:flex; flex-direction:column; gap:24px; max-width: 600px; margin: 0 auto; padding: 20px 0;">
-        
-        <div class="section-card">
-          <h3>Configurações do Lumen</h3>
-          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin-top: 6px;">
-            Personalize sua experiência no Lumen. Escolha quem está usando a aplicação no momento para que ela se adapte às suas preferências de tema visual e configure sua nuvem.
-          </p>
-        </div>
+        <div class="settings-container animate-fade-in" style="display:flex; flex-direction:column; gap:24px; max-width: 820px; margin: 0 auto; padding: 20px 0;">
 
-        <!-- Membro Ativo Card -->
-        <div class="section-card" style="padding: 24px;">
-          <h4 style="margin: 0 0 16px 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">Membro Ativo</h4>
-          
-          <div style="display: flex; gap: 16px;">
-            <button class="settings-user-btn ${activeUser === 'Paula' ? 'active' : ''}" data-user="Paula" style="flex: 1; padding: 20px; border-radius: 8px; border: 2px solid ${activeUser === 'Paula' ? 'var(--accent-secondary)' : 'var(--border-color)'}; background: ${activeUser === 'Paula' ? 'rgba(var(--accent-secondary-rgb, 100, 180, 240), 0.08)' : 'var(--bg-card)'}; color: var(--text-main); font-weight: 600; cursor: pointer; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; transition: all 0.2s;">
-              <div style="width: 40px; height: 40px; border-radius: 50%; background: hsl(320, 80%, 60%); color: white; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: bold;">P</div>
-              Paula
-            </button>
-            <button class="settings-user-btn ${activeUser === 'Alcides' ? 'active' : ''}" data-user="Alcides" style="flex: 1; padding: 20px; border-radius: 8px; border: 2px solid ${activeUser === 'Alcides' ? 'var(--accent-secondary)' : 'var(--border-color)'}; background: ${activeUser === 'Alcides' ? 'rgba(var(--accent-secondary-rgb, 100, 180, 240), 0.08)' : 'var(--bg-card)'}; color: var(--text-main); font-weight: 600; cursor: pointer; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; transition: all 0.2s;">
-              <div style="width: 40px; height: 40px; border-radius: 50%; background: hsl(200, 85%, 55%); color: white; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: bold;">A</div>
-              Alcides
-            </button>
-            <button class="settings-user-btn ${activeUser === 'Casal' ? 'active' : ''}" data-user="Casal" style="flex: 1; padding: 20px; border-radius: 8px; border: 2px solid ${activeUser === 'Casal' ? 'var(--accent-secondary)' : 'var(--border-color)'}; background: ${activeUser === 'Casal' ? 'rgba(var(--accent-secondary-rgb, 100, 180, 240), 0.08)' : 'var(--bg-card)'}; color: var(--text-main); font-weight: 600; cursor: pointer; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; transition: all 0.2s;">
-              <div style="width: 40px; height: 40px; border-radius: 50%; background: var(--text-muted); color: white; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: bold;">C</div>
-              Casal
-            </button>
-          </div>
-        </div>
-
-        <!-- Preferências de Tema Card -->
+        <!-- Sua Conta & Preferências Card (Identidade Única) -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">Preferências de Tema Visual</h4>
-          
-          <!-- Tema Paula -->
-          <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border-color);">
-            <span style="font-weight: 600;">Preferência da Paula</span>
-            <div style="display: flex; gap: 4px;">
-              <button class="btn theme-pref-btn ${themePaula === 'light' ? 'btn-primary' : 'btn-secondary'}" data-user="Paula" data-theme="light" style="padding: 6px 12px; font-size: 12px;">Claro</button>
-              <button class="btn theme-pref-btn ${themePaula === 'dark' ? 'btn-primary' : 'btn-secondary'}" data-user="Paula" data-theme="dark" style="padding: 6px 12px; font-size: 12px;">Escuro</button>
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+            <div>
+              <h3 style="margin: 0; border: none; padding: 0;">Configurações & Conta</h3>
+              <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin-top: 6px;">
+                Sua identidade, permissões e integrações (incluindo Meta Muse IA) seguem automaticamente o seu login autenticado.
+              </p>
             </div>
+            <span class="badge" style="padding: 4px 10px; font-size: 11px; font-weight: 700; ${roleBadgeStyle}">
+              ${escapeHtml(roleLabelUser)}
+            </span>
           </div>
 
-          <!-- Tema Alcides -->
-          <div style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border-color);">
-            <span style="font-weight: 600;">Preferência do Alcides</span>
-            <div style="display: flex; gap: 4px;">
-              <button class="btn theme-pref-btn ${themeAlcides === 'light' ? 'btn-primary' : 'btn-secondary'}" data-user="Alcides" data-theme="light" style="padding: 6px 12px; font-size: 12px;">Claro</button>
-              <button class="btn theme-pref-btn ${themeAlcides === 'dark' ? 'btn-primary' : 'btn-secondary'}" data-user="Alcides" data-theme="dark" style="padding: 6px 12px; font-size: 12px;">Escuro</button>
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; background: var(--bg-sidebar); border: 1px solid var(--border-color); border-radius: 8px; padding: 14px 16px;">
+            <div style="display: flex; align-items: center; gap: 12px;">
+              <div style="width: 42px; height: 42px; border-radius: 50%; background: var(--accent-primary); color: white; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 700; flex-shrink: 0;">
+                ${escapeHtml(displayName.charAt(0).toUpperCase())}
+              </div>
+              <div>
+                <div style="font-weight: 700; font-size: 15px; color: var(--text-main);">${escapeHtml(displayName)}</div>
+                <div style="font-size: 12px; color: var(--text-secondary); font-family: monospace;">
+                  ${isSbConnected ? escapeHtml(sbEmail) : 'Sessão local / demonstração'}
+                </div>
+              </div>
             </div>
-          </div>
 
-          <!-- Tema Casal -->
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 600;">Preferência do Casal (Geral)</span>
-            <div style="display: flex; gap: 4px;">
-              <button class="btn theme-pref-btn ${themeCasal === 'light' ? 'btn-primary' : 'btn-secondary'}" data-user="Casal" data-theme="light" style="padding: 6px 12px; font-size: 12px;">Claro</button>
-              <button class="btn theme-pref-btn ${themeCasal === 'dark' ? 'btn-primary' : 'btn-secondary'}" data-user="Casal" data-theme="dark" style="padding: 6px 12px; font-size: 12px;">Escuro</button>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="font-size: 12px; color: var(--text-secondary); font-weight: 600;">Tema Visual:</span>
+              <button type="button" class="btn theme-pref-btn ${currentTheme === 'light' ? 'btn-primary' : 'btn-secondary'}" data-theme="light" style="padding: 6px 12px; font-size: 12px;">Claro</button>
+              <button type="button" class="btn theme-pref-btn ${currentTheme === 'dark' ? 'btn-primary' : 'btn-secondary'}" data-theme="dark" style="padding: 6px 12px; font-size: 12px;">Escuro</button>
             </div>
           </div>
         </div>
 
         <!-- Supabase Cloud Card -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between;">
+          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
             <span>Sincronização Supabase Cloud</span>
             <span style="font-size: 11px; padding: 4px 8px; border-radius: 4px; font-weight: bold; background: ${isSbConnected ? 'var(--color-income-bg)' : 'var(--color-expense-bg)'}; color: ${isSbConnected ? 'var(--color-income)' : 'var(--color-expense)'};">
-              ${isSbConnected ? 'Conectado (Nuvem Ativa)' : 'Desconectado (Modo Local)'}
+              ${isSbConnected ? 'Conectado (Nuvem Ativa)' : 'Desconectado (Modo Local/Demo)'}
             </span>
           </h4>
 
           ${isSbConnected ? `
             <div style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px;">
               <div><strong>URL do Projeto:</strong> <span style="font-family: monospace; color: var(--text-main); word-break: break-all;">${escapeHtml(sbUrl)}</span></div>
-              <div><strong>E-mail Autenticado:</strong> <span style="font-family: monospace; color: var(--text-main);">${escapeHtml(sbEmail)}</span></div>
+              <div><strong>Conta Autenticada:</strong> <span style="font-family: monospace; color: var(--text-main);">${escapeHtml(sbEmail)}</span></div>
             </div>
-            <div style="display: flex; gap: 12px;">
-              ${isAdmin ? `
-                <button class="btn btn-primary" id="btn-supabase-migrate" style="flex: 1; padding: 10px; font-size: 12px;">
-                  Exportar Dados Locais para Nuvem
-                </button>
-              ` : ''}
-              <button class="btn btn-secondary" id="btn-supabase-disconnect" style="padding: 10px; font-size: 12px; border-color: var(--color-expense); color: var(--color-expense);">
-                Desconectar Nuvem
+            <div style="display: flex; gap: 12px; justify-content: flex-end;">
+              <button type="button" class="btn btn-secondary" id="btn-supabase-disconnect" style="padding: 9px 16px; font-size: 12px; border-color: var(--color-expense); color: var(--color-expense);">
+                Sair da Conta (Desconectar)
               </button>
             </div>
           ` : `
             <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-              Conecte-se ao seu projeto do Supabase para manter seus dados financeiros sincronizados em tempo real na nuvem para você e seu cônjuge.
+              Entre com sua conta do Supabase para sincronizar seus dados financeiros reais em tempo real entre todos os dispositivos.
             </p>
             <form id="supabase-settings-form" style="display: flex; flex-direction: column; gap: 12px;">
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="sb-settings-url" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase URL</label>
-                <input type="url" id="sb-settings-url" value="${escapeHtml(sbUrl)}" placeholder="https://your-project.supabase.co" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="sb-settings-key" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase Anon Key</label>
-                <input type="password" id="sb-settings-key" value="${escapeHtml(sbKey)}" placeholder="eyJhbGciOi..." required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="sb-settings-email" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">E-mail do Casal</label>
-                <input type="email" id="sb-settings-email" value="${escapeHtml(sbEmail)}" placeholder="casal@exemplo.com" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="sb-settings-pass" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Senha</label>
-                <input type="password" id="sb-settings-pass" placeholder="******" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;">
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <label for="sb-settings-url" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase URL</label>
+                  <input type="url" id="sb-settings-url" value="${escapeHtml(sbUrl)}" placeholder="https://seu-projeto.supabase.co" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <label for="sb-settings-key" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Supabase Anon Key</label>
+                  <input type="password" id="sb-settings-key" value="${escapeHtml(sbKey)}" placeholder="eyJhbGciOi..." required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <label for="sb-settings-email" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">E-mail</label>
+                  <input type="email" id="sb-settings-email" value="${escapeHtml(localStorage.getItem("lumen_supabase_email") || "")}" placeholder="nome@exemplo.com" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <label for="sb-settings-pass" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Senha</label>
+                  <input type="password" id="sb-settings-pass" placeholder="******" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                </div>
               </div>
               <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600; margin-top: 4px;">
                 Conectar e Carregar Dados do Banco
@@ -145,7 +120,7 @@ class SettingsPage {
         </div>
 
         ${isSbConnected ? `
-        <!-- Integração Meta Muse IA (Remote MCP Server — Self-Service para qualquer usuário) -->
+        <!-- Integração Meta Muse IA (Remote MCP Server — Self-Service por Login) -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
             <span>Integração Meta Muse IA (MCP)</span>
@@ -157,6 +132,7 @@ class SettingsPage {
           <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
             Conecte seu próprio <strong>Meta Muse IA</strong> (App, Web ou WhatsApp) ou qualquer cliente MCP ao Lumen.
             Cada chave pertence exclusivamente ao seu login (<strong>${escapeHtml(sbEmail)}</strong>) e herda automaticamente seu perfil: <strong>${escapeHtml(roleLabelUser)}</strong>.
+            A conexão fica salva na nuvem da Meta e funciona em qualquer dispositivo onde você usar o Muse.
           </p>
 
           <!-- Endpoint URL -->
@@ -188,9 +164,9 @@ class SettingsPage {
 
           <!-- Generate New Key Form -->
           <form id="mcp-create-token-form" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end;">
-            <div style="flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 4px;">
+            <div style="flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 4px;">
               <label for="mcp-token-label" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Apelido da nova chave</label>
-              <input type="text" id="mcp-token-label" maxlength="80" placeholder="Ex.: WhatsApp Alcides, Muse Celular" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+              <input type="text" id="mcp-token-label" maxlength="80" placeholder="Ex.: WhatsApp ${escapeHtml(displayName)}, Muse Celular" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
             </div>
             <button type="submit" id="btn-mcp-generate-token" class="btn btn-primary" style="padding: 8px 14px; font-size: 12px; font-weight: 600; white-space: nowrap;">
               Gerar Chave
@@ -284,31 +260,164 @@ class SettingsPage {
         </div>
         ` : ''}
 
+        ${isAdmin && isSbConnected ? `
+        <!-- Perfis de Acesso & Usuários (Admin Only — Sem UAC local, protegido por Supabase Auth + RLS) -->
+        <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
+          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+            <span>Perfis de Acesso (RBAC)</span>
+            <span style="font-size: 11px; padding: 4px 8px; border-radius: 4px; font-weight: bold; background: var(--accent-primary-glow); color: var(--accent-primary);">
+              Protegido por RLS
+            </span>
+          </h4>
+          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+            Defina o nível de permissão de cada e-mail no banco de dados. As regras valem simultaneamente para o aplicativo Web e para o Meta Muse IA.
+          </p>
+
+          <div id="rbac-roles-list" style="display: flex; flex-direction: column; gap: 8px; background: var(--bg-sidebar); border: 1px solid var(--border-color); padding: 12px; border-radius: 6px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">
+              <span style="font-family: monospace; color: var(--text-muted);">alcides@lumen.com.br</span>
+              <span class="badge" style="background: var(--color-income-bg); color: var(--color-income);">Administrador Master</span>
+            </div>
+            ${Object.entries((app.settings && app.settings.user_roles) || {}).map(([email, role]) => `
+              <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border-color); padding: 6px 0;">
+                <span style="font-family: monospace; word-break: break-all;">${escapeHtml(email)}</span>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <span class="badge" style="background: ${role === 'admin' ? 'var(--color-income-bg)' : (role === 'editor' ? 'var(--color-warning-bg)' : 'rgba(255,255,255,0.06)')}; color: ${role === 'admin' ? 'var(--color-income)' : (role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)')};">
+                    ${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}
+                  </span>
+                  <button type="button" class="remove-role-btn btn" data-email="${escapeHtml(email)}" style="padding: 2px 6px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Remover</button>
+                </div>
+              </div>
+            `).join("")}
+
+            <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+              <input type="email" id="new-role-email" placeholder="email@exemplo.com" style="flex: 1; min-width: 180px; padding: 7px 10px; font-size: 12px; background: var(--bg-base); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+              <select id="new-role-select" style="padding: 7px 10px; font-size: 12px; background: var(--bg-base); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                <option value="editor">Editor</option>
+                <option value="viewer">Leitor</option>
+                <option value="admin">Administrador</option>
+              </select>
+              <button type="button" id="add-role-mapping-btn" class="btn btn-primary" style="padding: 7px 14px; font-size: 12px; height: auto; cursor: pointer;">Salvar Papel</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cadastro de Novos Usuários Card (Admin Only — via Edge Function admin-create-user) -->
+        <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
+          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
+            Cadastrar Novo Usuário na Nuvem
+          </h4>
+          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+            Cria a conta já confirmada no Supabase Auth e atribui o papel escolhido sem encerrar sua sessão atual.
+          </p>
+          <form id="settings-signup-form" style="display: flex; flex-direction: column; gap: 12px;">
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;">
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="signup-email" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">E-mail do Usuário</label>
+                <input type="email" id="signup-email" placeholder="usuario@lumen.com.br" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="signup-password" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Senha Provisória</label>
+                <input type="password" id="signup-password" placeholder="Mínimo 6 caracteres" minlength="6" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 4px;">
+                <label for="signup-role" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Perfil de Acesso</label>
+                <select id="signup-role" style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
+                  <option value="editor">Editor (Pode inserir e editar)</option>
+                  <option value="viewer">Leitor (Apenas visualização)</option>
+                  <option value="admin">Administrador (Acesso completo)</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600; margin-top: 4px; cursor: pointer;">
+              Criar Usuário na Nuvem
+            </button>
+          </form>
+        </div>
+
+        <!-- Usuários Cadastrados na Nuvem Card (Admin Only) -->
+        <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
+          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
+            Usuários Cadastrados na Nuvem
+          </h4>
+
+          ${!state.usersListLoaded ? `
+            <div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 12px 0;">
+              Carregando usuários da nuvem...
+            </div>
+          ` : (state.usersListError ? `
+            <div style="font-size: 12px; color: var(--color-expense); padding: 8px; border: 1px solid var(--color-expense-bg); border-radius: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <span>${escapeHtml(state.usersListError)}</span>
+              <button type="button" id="btn-retry-users-list" class="btn btn-secondary" style="padding: 4px 8px; font-size: 11px; white-space: nowrap;">Tentar novamente</button>
+            </div>
+          ` : `
+            <div style="overflow-x: auto; width: 100%;">
+              <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+                <thead>
+                  <tr style="border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-weight: 600;">
+                    <th style="padding: 8px 4px;">E-mail</th>
+                    <th style="padding: 8px 4px;">Perfil</th>
+                    <th style="padding: 8px 4px;">Último Acesso</th>
+                    <th style="padding: 8px 4px; text-align: right;">Ações</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${(state.usersList || []).map(u => {
+                    const emailTrim = u.email ? u.email.toLowerCase().trim() : '';
+                    const role = app.getUserRole(emailTrim);
+                    const roleLabel = role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor');
+                    const roleColor = role === 'admin' ? 'var(--color-income)' : (role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)');
+                    const lastLogin = u.last_sign_in_at ? new Date(u.last_sign_in_at).toLocaleString('pt-BR') : 'Nunca acessou';
+                    const isMaster = emailTrim === 'alcides@lumen.com.br' || emailTrim === 'neto_gurgel@hotmail.com';
+                    const isSelf = emailTrim === sbEmail.toLowerCase().trim();
+
+                    return `
+                      <tr style="border-bottom: 1px solid var(--border-color);">
+                        <td style="padding: 10px 4px; font-family: monospace; word-break: break-all;">${escapeHtml(u.email)}</td>
+                        <td style="padding: 10px 4px; font-weight: 600; color: ${roleColor};">${roleLabel}</td>
+                        <td style="padding: 10px 4px; color: var(--text-secondary);">${lastLogin}</td>
+                        <td style="padding: 10px 4px; text-align: right;">
+                          ${(isMaster || isSelf) ? `
+                            <span style="font-size: 10px; color: var(--text-muted); font-style: italic;">${isMaster ? 'Master' : 'Você'}</span>
+                          ` : `
+                            <button type="button" class="btn btn-delete delete-cloud-user-btn" data-user-id="${escapeHtml(u.id)}" data-user-email="${escapeHtml(u.email)}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
+                          `}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `)}
+        </div>
+        ` : ''}
+
         ${isAdmin ? `
         <!-- JSON Backup Import Card (Admin Only) -->
         <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
-            Importar Banco de Dados Local (JSON)
+            Importar Backup Local (JSON)
           </h4>
           <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-            Se você possui arquivos de dados locais (como <code>transactions.json</code>, <code>accounts.json</code>, etc.) na pasta do seu computador, selecione-os abaixo para restaurar seu histórico no aplicativo e sincronizar na nuvem.
+            Se você possui arquivos de backup locais (<code>accounts.json</code>, <code>categories.json</code>, <code>transactions.json</code>, <code>batches.json</code>), selecione-os abaixo para restaurar o histórico.
           </p>
           <div style="display: flex; flex-direction: column; gap: 10px; font-size: 12px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
               <span><strong>Contas (accounts.json):</strong></span>
-              <input type="file" id="json-import-accounts" accept=".json" style="max-width: 220px; font-size: 11px;">
+              <input type="file" id="json-import-accounts" accept=".json" style="max-width: 240px; font-size: 11px;">
             </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
               <span><strong>Categorias (categories.json):</strong></span>
-              <input type="file" id="json-import-categories" accept=".json" style="max-width: 220px; font-size: 11px;">
+              <input type="file" id="json-import-categories" accept=".json" style="max-width: 240px; font-size: 11px;">
             </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; flex-wrap: wrap;">
               <span><strong>Transações (transactions.json):</strong></span>
-              <input type="file" id="json-import-transactions" accept=".json" style="max-width: 220px; font-size: 11px;">
+              <input type="file" id="json-import-transactions" accept=".json" style="max-width: 240px; font-size: 11px;">
             </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
               <span><strong>Lotes (batches.json):</strong></span>
-              <input type="file" id="json-import-batches" accept=".json" style="max-width: 220px; font-size: 11px;">
+              <input type="file" id="json-import-batches" accept=".json" style="max-width: 240px; font-size: 11px;">
             </div>
           </div>
           <button type="button" class="btn btn-primary" id="btn-json-import-submit" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600; margin-top: 4px;">
@@ -316,154 +425,22 @@ class SettingsPage {
           </button>
         </div>
 
-        <!-- Access Control / UAC Settings Card (Admin Only, never prefill secret in DOM) -->
-        <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-          <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary); display: flex; align-items: center; justify-content: space-between;">
-            <span>Controle de Acesso & UAC</span>
-            <span style="font-size: 11px; padding: 4px 8px; border-radius: 4px; font-weight: bold; background: var(--accent-primary); color: white;">
-              Segurança Ativa
-            </span>
-          </h4>
-          
-          <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-            Defina a senha mestra utilizada pelo Controle de Contas (UAC) para autorizar ações restritas e gerencie perfis de acesso de convidados.
-          </p>
-          
-          <form id="settings-uac-config-form" style="display: flex; flex-direction: column; gap: 12px;">
-            <div style="display: flex; flex-direction: column; gap: 6px;">
-              <label for="settings-uac-master-pass" style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Nova Senha Mestra do Administrador (UAC)</label>
-              <input type="password" id="settings-uac-master-pass" value="" placeholder="Digite a nova senha mestra (mín. 6 caracteres)" autocomplete="new-password" required style="padding: 8px; font-size: 13px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 6px; font-family: inherit;">
-            </div>
-
-            <div style="display: flex; flex-direction: column; gap: 6px;">
-              <label style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">Mapeamento de Perfis de Acesso</label>
-              <div id="uac-roles-list" style="display: flex; flex-direction: column; gap: 8px; background: rgba(0,0,0,0.15); border: 1px solid var(--border-color); padding: 12px; border-radius: 6px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px;">
-                  <span style="font-family: monospace; color: var(--text-muted);">alcides@lumen.com.br</span>
-                  <span class="badge" style="background: var(--color-income-bg); color: var(--color-income);">Administrador Master</span>
-                </div>
-                ${Object.entries(app.settings.user_roles || {}).map(([email, role]) => `
-                  <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; padding-top: 4px;">
-                    <span style="font-family: monospace;">${escapeHtml(email)}</span>
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                      <span class="badge" style="background: ${role === 'editor' ? 'var(--color-warning-bg)' : 'rgba(255,255,255,0.05)'}; color: ${role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)'};">${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}</span>
-                      <button type="button" class="remove-role-btn btn" data-email="${escapeHtml(email)}" style="padding: 2px 6px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
-                    </div>
-                  </div>
-                `).join("")}
-                
-                <div style="display: flex; gap: 8px; margin-top: 8px;">
-                  <input type="email" id="new-role-email" placeholder="email@exemplo.com" style="flex: 1; padding: 6px; font-size: 11px; background: var(--bg-base); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-                  <select id="new-role-select" style="padding: 6px; font-size: 11px; background: var(--bg-base); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-                    <option value="editor">Editor</option>
-                    <option value="viewer">Leitor</option>
-                  </select>
-                  <button type="button" id="add-role-mapping-btn" class="btn btn-secondary" style="padding: 6px 12px; font-size: 11px; height: auto; cursor: pointer;">Adicionar</button>
-                </div>
-              </div>
-            </div>
-
-            <button type="submit" class="btn btn-primary" style="padding: 10px; font-size: 13px; font-weight: 600; border-radius: 6px; margin-top: 4px; cursor: pointer;">
-              Salvar Configurações UAC
-            </button>
-          </form>
-        </div>
-
-        <!-- Cadastro de Novos Usuários Card (Apenas Admin) -->
-          <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-            <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
-              Cadastrar Novo Usuário na Nuvem
-            </h4>
-            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-              Cadastre uma nova credencial no Supabase para permitir o acesso de outro membro ou leitor da família.
-            </p>
-            <form id="settings-signup-form" style="display: flex; flex-direction: column; gap: 12px;">
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="signup-email" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">E-mail do Usuário</label>
-                <input type="email" id="signup-email" placeholder="usuario@lumen.com" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="signup-password" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Senha Provisória</label>
-                <input type="password" id="signup-password" placeholder="Mínimo 6 caracteres" required style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-              </div>
-              <div style="display: flex; flex-direction: column; gap: 4px;">
-                <label for="signup-role" style="font-size: 11px; font-weight: 600; color: var(--text-secondary);">Nível de Acesso (UAC)</label>
-                <select id="signup-role" style="padding: 8px; font-size: 12px; background: var(--bg-sidebar); border: 1px solid var(--border-color); color: var(--text-main); border-radius: 4px; font-family: inherit;">
-                  <option value="editor">Editor (Pode inserir e editar dados)</option>
-                  <option value="viewer">Leitor (Apenas visualização)</option>
-                  <option value="admin">Administrador (Acesso completo e UAC)</option>
-                </select>
-              </div>
-              <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600; margin-top: 4px; cursor: pointer;">
-                Criar Usuário na Nuvem
-              </button>
-            </form>
-          </div>
-
-          <!-- Usuários Cadastrados na Nuvem Card (Apenas Admin) -->
-          <div class="section-card" style="padding: 24px; display: flex; flex-direction: column; gap: 16px;">
-            <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--text-secondary);">
-              Usuários Cadastrados na Nuvem
-            </h4>
-            
-            ${!state.usersListLoaded ? `
-              <div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 12px 0;">
-                Carregando usuários da nuvem...
-              </div>
-            ` : `
-              <div style="overflow-x: auto; width: 100%;">
-                <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
-                  <thead>
-                    <tr style="border-bottom: 1px solid var(--border-color); color: var(--text-muted); font-weight: 600;">
-                      <th style="padding: 8px 4px;">E-mail</th>
-                      <th style="padding: 8px 4px;">Perfil</th>
-                      <th style="padding: 8px 4px;">Último Acesso</th>
-                      <th style="padding: 8px 4px; text-align: right;">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${(state.usersList || []).map(u => {
-                      const emailTrim = u.email ? u.email.toLowerCase().trim() : '';
-                      const role = app.getUserRole(emailTrim);
-                      
-                      const roleLabel = role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor');
-                      const roleColor = role === 'admin' ? 'var(--color-income)' : (role === 'editor' ? 'var(--color-warning)' : 'var(--text-muted)');
-                      
-                      const lastLogin = u.last_sign_in_at ? new Date(u.last_sign_in_at).toLocaleString('pt-BR') : 'Nunca acessou';
-                      const isMaster = emailTrim === 'alcides@lumen.com.br' || emailTrim === 'neto_gurgel@hotmail.com';
-                      
-                      return `
-                        <tr style="border-bottom: 1px solid var(--border-color);">
-                          <td style="padding: 10px 4px; font-family: monospace; word-break: break-all;">${escapeHtml(u.email)}</td>
-                          <td style="padding: 10px 4px; font-weight: 600; color: ${roleColor};">${roleLabel}</td>
-                          <td style="padding: 10px 4px; color: var(--text-secondary);">${lastLogin}</td>
-                          <td style="padding: 10px 4px; text-align: right;">
-                            ${isMaster ? `
-                              <span style="font-size: 10px; color: var(--text-muted); font-style: italic;">Master</span>
-                            ` : `
-                              <button type="button" class="btn btn-delete delete-cloud-user-btn" data-user-id="${escapeHtml(u.id)}" data-user-email="${escapeHtml(u.email)}" style="padding: 4px 8px; font-size: 10px; border-color: var(--color-expense); color: var(--color-expense); height: auto; cursor: pointer;">Excluir</button>
-                            `}
-                          </td>
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
-              </div>
-            `}
-          </div>
-
         <!-- Zona de Perigo Card (Admin Only) -->
-        <div class="section-card" style="padding: 24px; border: 1px solid var(--color-expense-bg); background-color: hsla(0, 85%, 60%, 0.03); display: flex; flex-direction: column; gap: 16px;">
+        <div class="section-card" style="padding: 24px; border: 1px solid var(--color-expense-bg); background-color: hsla(0, 85%, 60%, 0.03); display: flex; flex-direction: column; gap: 14px;">
           <h4 style="margin: 0; font-size: 14px; text-transform: uppercase; color: var(--color-expense);">
             Zona de Perigo
           </h4>
           <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-            Desejam começar a usar o Lumen com seus dados reais? 
-            Clique no botão abaixo para apagar permanentemente todas as contas, categorias, transações e histórico do navegador, do OneDrive e da nuvem do Supabase para iniciar do zero. Esta operação não pode ser desfeita!
+            Apaga permanentemente todas as contas, categorias, transações, lotes e cenários para começar do zero. Os usuários cadastrados e seus perfis de acesso (<code>user_roles</code>) são preservados.
           </p>
+          ${isSbConnected ? `
+            <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); cursor: pointer;">
+              <input type="checkbox" id="reset-revoke-mcp-checkbox" style="accent-color: var(--color-expense); width: 14px; height: 14px;">
+              Revogar também todas as chaves de integração do Meta Muse IA (MCP)
+            </label>
+          ` : ''}
           <button type="button" id="reset-database-btn" class="btn btn-danger" style="font-weight: 600; width: 100%; padding: 10px; font-size: 13px;">
-            Resetar Banco de Dados
+            Resetar Dados Financeiros
           </button>
         </div>
         ` : ''}
@@ -473,7 +450,7 @@ class SettingsPage {
     } catch (e) {
       console.error("Erro ao renderizar SettingsPage:", e);
       return `
-        <div class="settings-container animate-fade-in" style="padding: 20px 0; max-width: 600px; margin: 0 auto;">
+        <div class="settings-container animate-fade-in" style="padding: 20px 0; max-width: 820px; margin: 0 auto;">
           <div class="section-card" style="border: 1px solid var(--color-expense-bg); background: hsla(0, 85%, 60%, 0.05);">
             <h3 style="color: var(--color-expense);">⚠️ Falha ao Carregar Configurações</h3>
             <p style="font-size: 13px; line-height: 1.5; color: var(--text-secondary); margin-top: 8px;">
@@ -487,365 +464,266 @@ class SettingsPage {
   }
 
   static initEvents(app, state, appInstance) {
-    // 1. Handle Active User Change
-    const userButtons = document.querySelectorAll(".settings-user-btn");
-    userButtons.forEach(btn => {
+    // 1. Handle Device Theme Preference (Single Identity)
+    document.querySelectorAll(".theme-pref-btn").forEach(btn => {
       btn.addEventListener("click", (e) => {
-        const selectedUser = e.currentTarget.getAttribute("data-user");
-        sessionStorage.setItem("lumen_active_user", selectedUser);
-        
-        // Load the chosen user's theme preference and apply it
-        const theme = localStorage.getItem(`lumen_theme_${selectedUser}`) || "dark";
-        localStorage.setItem("lumen_theme", theme);
-        
-        if (theme === "light") {
-          document.body.classList.add("light-theme");
-        } else {
-          document.body.classList.remove("light-theme");
-        }
-
-        // Update welcome tags and UI
-        appInstance.updateWelcomeText();
-        appInstance.updateThemeUI();
-        appInstance.renderActivePage(); // Reload settings page
-      });
-    });
-
-    // 2. Handle Theme Preference Change
-    const themeButtons = document.querySelectorAll(".theme-pref-btn");
-    themeButtons.forEach(btn => {
-      btn.addEventListener("click", (e) => {
-        const user = e.currentTarget.getAttribute("data-user");
         const theme = e.currentTarget.getAttribute("data-theme");
-        
-        localStorage.setItem(`lumen_theme_${user}`, theme);
-
-        // If the edited user is the currently active user, apply the theme immediately
-        const activeUser = sessionStorage.getItem("lumen_active_user") || "Casal";
-        if (user === activeUser) {
-          localStorage.setItem("lumen_theme", theme);
-          if (theme === "light") {
-            document.body.classList.add("light-theme");
-          } else {
-            document.body.classList.remove("light-theme");
-          }
-          appInstance.updateThemeUI();
-        }
-
-        appInstance.renderActivePage(); // Refresh UI to toggle button highlights
+        appInstance.setTheme(theme);
+        appInstance.renderActivePage();
       });
     });
 
-    // 3. Handle Supabase Connection Form Submit
+    // 2. Handle Supabase Connection Form Submit (Works directly from Demo/Offline mode without UAC)
     const sbForm = document.getElementById("supabase-settings-form");
     if (sbForm) {
-      sbForm.addEventListener("submit", (e) => {
+      sbForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const url = document.getElementById("sb-settings-url").value.trim();
         const key = document.getElementById("sb-settings-key").value.trim();
         const email = document.getElementById("sb-settings-email").value.trim();
         const pass = document.getElementById("sb-settings-pass").value;
 
-        app.requestAdminAuthorization("Conectar ao Supabase Cloud", async () => {
-          const btn = sbForm.querySelector("button[type='submit']");
-          const originalText = btn.textContent;
-          btn.textContent = "Conectando...";
-          btn.setAttribute("disabled", "true");
+        const btn = sbForm.querySelector("button[type='submit']");
+        const originalText = btn.textContent;
+        btn.textContent = "Conectando...";
+        btn.setAttribute("disabled", "true");
 
-          try {
-            // Snapshot local data BEFORE login/init so migration works cleanly
-            const localSnapshot = appInstance.storage.loadFromLocalStorage();
+        try {
+          await appInstance.storage.loginSupabase(url, key, email, pass, true);
+          appInstance.storage.clearLocalFinancialCache();
+          appInstance.resetSessionScopedState();
 
-            // Log into Supabase
-            await appInstance.storage.loginSupabase(url, key, email, pass, true);
-            state.mcpTokensReqSeq = (state.mcpTokensReqSeq || 0) + 1;
-            state.mcpNewTokenReveal = null;
-            state.mcpTokens = [];
-            state.mcpTokensLoaded = false;
-            state.mcpTokensLoading = false;
-            state.mcpCurrentUserId = null;
-            state.mcpTokensError = null;
+          await app.init();
+          appInstance.initializeRealtime();
 
-            // Force load of fresh database records from Cloud
-            await app.init();
+          const warningBar = document.getElementById("demo-warning-bar");
+          if (warningBar) warningBar.style.display = "none";
 
-            // Activate Realtime sync
-            appInstance.initializeRealtime();
+          appInstance.applySavedTheme();
+          appInstance.updateWelcomeText();
+          appInstance.updateSyncUI();
+          appInstance.updateTasksBadge();
 
-            // Auto-migration check: Admin-only, checked against unfiltered cloud DB
-            if (
-              app.isAdmin() &&
-              app.allAccounts.length === 0 &&
-              app.allTransactions.length === 0 &&
-              (localSnapshot.accounts.length > 0 || localSnapshot.transactions.length > 0)
-            ) {
-              if (confirm("Seu banco de dados do Supabase parece estar vazio, mas você possui dados locais salvos. Deseja enviar seus dados locais para o Supabase agora?")) {
-                await appInstance.storage.migrateLocalDataToSupabase(localSnapshot, true);
-                await app.init();
-              }
-            }
-
-            // Refresh application headers
-            appInstance.updateWelcomeText();
-            appInstance.updateSyncUI();
-
-            alert("Conectado ao Supabase Cloud com sucesso! Seus dados estão sincronizados.");
-            appInstance.renderActivePage();
-          } catch (err) {
-            alert("Erro de conexão com o Supabase: " + err.message);
-          } finally {
-            btn.textContent = originalText;
-            btn.removeAttribute("disabled");
-          }
-        });
+          alert("Conectado ao Supabase Cloud com sucesso! Seus dados estão sincronizados.");
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Erro de conexão com o Supabase: " + err.message);
+        } finally {
+          btn.textContent = originalText;
+          btn.removeAttribute("disabled");
+        }
       });
     }
 
-    // 4. Handle Supabase Disconnect Click
+    // 3. Handle Supabase Disconnect / Logout (Available to ANY authenticated role without UAC)
     const btnDisconnect = document.getElementById("btn-supabase-disconnect");
     if (btnDisconnect) {
-      btnDisconnect.addEventListener("click", () => {
-        app.requestAdminAuthorization("Desconectar do Supabase Cloud", async () => {
-          if (confirm("Deseja mesmo desconectar do Supabase Cloud? O aplicativo voltará ao modo local offline.")) {
-            try {
-              await appInstance.storage.logoutSupabase();
-              state.mcpTokensReqSeq = (state.mcpTokensReqSeq || 0) + 1;
-              state.mcpNewTokenReveal = null;
-              state.mcpTokens = [];
-              state.mcpTokensLoaded = false;
-              state.mcpTokensLoading = false;
-              state.mcpCurrentUserId = null;
-              state.mcpTokensError = null;
-              
-              // Reinitialize local state from LocalStorage
-              await app.init();
-
-              // Adjust sidebar pills
-              const sbPill = document.getElementById("supabase-sync-pill");
-              const odPill = document.getElementById("onedrive-sync-pill");
-              if (sbPill) sbPill.style.display = "none";
-              if (odPill) odPill.style.display = "flex";
-
-              appInstance.updateWelcomeText();
-              appInstance.updateSyncUI();
-
-              alert("Desconectado do Supabase Cloud. Voltando ao banco local do navegador.");
-              appInstance.renderActivePage();
-            } catch (err) {
-              alert("Erro ao desconectar: " + err.message);
-            }
-          }
-        });
+      btnDisconnect.addEventListener("click", async () => {
+        if (!confirm("Deseja sair da sua conta e voltar para a tela de login?")) return;
+        try {
+          appInstance.resetSessionScopedState();
+          await appInstance.storage.logoutSupabase();
+          window.location.reload();
+        } catch (err) {
+          alert("Erro ao desconectar: " + err.message);
+        }
       });
     }
 
-    // 5. Handle Supabase Migration (push local storage -> cloud)
-    const btnMigrate = document.getElementById("btn-supabase-migrate");
-    if (btnMigrate) {
-      btnMigrate.addEventListener("click", () => {
-        app.requestAdminAuthorization("Exportar Dados Locais para Nuvem", async () => {
-          if (confirm("Isso enviará todos os seus dados locais atuais (contas, categorias, transações) para o Supabase, sobrescrevendo itens com o mesmo ID na nuvem. Deseja prosseguir?")) {
-            const originalText = btnMigrate.textContent;
-            btnMigrate.textContent = "Sincronizando...";
-            btnMigrate.setAttribute("disabled", "true");
-            try {
-              await appInstance.storage.migrateLocalDataToSupabase();
-              alert("Migração concluída! Todos os dados locais atuais foram copiados para o Supabase Cloud.");
-              appInstance.renderActivePage();
-            } catch (err) {
-              alert("Falha ao exportar dados: " + err.message);
-              btnMigrate.textContent = originalText;
-              btnMigrate.removeAttribute("disabled");
-            }
-          }
-        });
-      });
-    }
-
-    // 5.5 Handle JSON Backup Import
+    // 4. Handle JSON Backup Import (Admin Only)
     const btnJsonImport = document.getElementById("btn-json-import-submit");
     if (btnJsonImport) {
-      btnJsonImport.addEventListener("click", () => {
-        app.requestAdminAuthorization("Importar Banco de Dados JSON", async () => {
-          const fileAcc = document.getElementById("json-import-accounts").files[0];
-          const fileCat = document.getElementById("json-import-categories").files[0];
-          const fileTx = document.getElementById("json-import-transactions").files[0];
-          const fileBat = document.getElementById("json-import-batches").files[0];
+      btnJsonImport.addEventListener("click", async () => {
+        if (!app.isAdmin()) return;
+        const fileAcc = document.getElementById("json-import-accounts").files[0];
+        const fileCat = document.getElementById("json-import-categories").files[0];
+        const fileTx = document.getElementById("json-import-transactions").files[0];
+        const fileBat = document.getElementById("json-import-batches").files[0];
 
-          if (!fileAcc && !fileCat && !fileTx && !fileBat) {
-            alert("Selecione pelo menos um arquivo de backup (.json) para importar.");
-            return;
-          }
-
-          const originalText = btnJsonImport.textContent;
-          btnJsonImport.textContent = "Processando...";
-          btnJsonImport.setAttribute("disabled", "true");
-
-          try {
-            const readJsonFile = (file) => {
-              return new Promise((resolve, reject) => {
-                if (!file) { resolve(null); return; }
-                const reader = new FileReader();
-                reader.onload = (e) => {
-                  try {
-                    resolve(JSON.parse(e.target.result));
-                  } catch (err) {
-                    reject(new Error(`Erro ao ler o arquivo ${file.name}: ${err.message}`));
-                  }
-                };
-                reader.onerror = () => reject(new Error(`Falha ao ler o arquivo ${file.name}`));
-                reader.readAsText(file);
-              });
-            };
-
-            const [accounts, categories, transactions, batches] = await Promise.all([
-              readJsonFile(fileAcc),
-              readJsonFile(fileCat),
-              readJsonFile(fileTx),
-              readJsonFile(fileBat)
-            ]);
-
-            if (accounts !== null && !Array.isArray(accounts)) throw new Error("accounts.json deve conter um array JSON válido.");
-            if (categories !== null && !Array.isArray(categories)) throw new Error("categories.json deve conter um array JSON válido.");
-            if (transactions !== null && !Array.isArray(transactions)) throw new Error("transactions.json deve conter um array JSON válido.");
-            if (batches !== null && !Array.isArray(batches)) throw new Error("batches.json deve conter um array JSON válido.");
-
-            // Merge against active in-memory state (preserving scenarios & scenario_items!)
-            const dataToSave = {
-              accounts: accounts !== null ? accounts : app.allAccounts,
-              categories: categories !== null ? categories : app.categories,
-              transactions: transactions !== null ? transactions : app.allTransactions,
-              batches: batches !== null ? batches : app.batches,
-              scenarios: app.scenarios,
-              scenario_items: app.scenarioItems,
-              settings: app.settings,
-              syncSettings: true,
-              isAdmin: app.isAdmin()
-            };
-
-            await appInstance.storage.saveData(dataToSave);
-            await app.init();
-
-            alert("Backup importado e sincronizado com sucesso!");
-            appInstance.renderActivePage();
-          } catch (err) {
-            alert("Falha na importação: " + err.message);
-          } finally {
-            btnJsonImport.textContent = originalText;
-            btnJsonImport.removeAttribute("disabled");
-          }
-        });
-      });
-    }
-
-    // 6. Handle UAC Settings Form Submit
-    const uacForm = document.getElementById("settings-uac-config-form");
-    if (uacForm) {
-      uacForm.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const newPass = document.getElementById("settings-uac-master-pass").value;
-        if (!newPass || newPass.length < 6) {
-          alert("A senha mestra do UAC deve ter no mínimo 6 caracteres.");
+        if (!fileAcc && !fileCat && !fileTx && !fileBat) {
+          alert("Selecione pelo menos um arquivo de backup (.json) para importar.");
+          return;
+        }
+        if (!confirm("Deseja importar os arquivos JSON selecionados e sincronizar com o banco atual?")) {
           return;
         }
 
-        app.requestAdminAuthorization("Salvar Configurações UAC", async () => {
-          try {
-            app.settings.admin_master_password = newPass;
-            await app.save({ syncSettings: true });
-            alert("Senha mestra do UAC alterada com sucesso!");
-            appInstance.renderActivePage();
-          } catch (err) {
-            alert("Erro ao salvar senha mestra: " + err.message);
-          }
-        });
+        const originalText = btnJsonImport.textContent;
+        btnJsonImport.textContent = "Processando...";
+        btnJsonImport.setAttribute("disabled", "true");
+
+        try {
+          const readJsonFile = (file) => new Promise((resolve, reject) => {
+            if (!file) { resolve(null); return; }
+            const reader = new FileReader();
+            reader.onload = (e) => {
+              try { resolve(JSON.parse(e.target.result)); }
+              catch (err) { reject(new Error(`Erro ao ler ${file.name}: ${err.message}`)); }
+            };
+            reader.onerror = () => reject(new Error(`Falha ao ler ${file.name}`));
+            reader.readAsText(file);
+          });
+
+          const [accounts, categories, transactions, batches] = await Promise.all([
+            readJsonFile(fileAcc),
+            readJsonFile(fileCat),
+            readJsonFile(fileTx),
+            readJsonFile(fileBat)
+          ]);
+
+          if (accounts !== null && !Array.isArray(accounts)) throw new Error("accounts.json deve conter um array JSON válido.");
+          if (categories !== null && !Array.isArray(categories)) throw new Error("categories.json deve conter um array JSON válido.");
+          if (transactions !== null && !Array.isArray(transactions)) throw new Error("transactions.json deve conter um array JSON válido.");
+          if (batches !== null && !Array.isArray(batches)) throw new Error("batches.json deve conter um array JSON válido.");
+
+          const dataToSave = {
+            accounts: accounts !== null ? accounts : app.allAccounts,
+            categories: categories !== null ? categories : app.categories,
+            transactions: transactions !== null ? transactions : app.allTransactions,
+            batches: batches !== null ? batches : app.batches,
+            scenarios: app.scenarios,
+            scenario_items: app.scenarioItems,
+            settings: app.settings,
+            syncSettings: true,
+            isAdmin: app.isAdmin()
+          };
+
+          await appInstance.storage.saveData(dataToSave);
+          await app.init();
+
+          alert("Backup importado e sincronizado com sucesso!");
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Falha na importação: " + err.message);
+        } finally {
+          btnJsonImport.textContent = originalText;
+          btnJsonImport.removeAttribute("disabled");
+        }
       });
     }
 
-    // 7. Handle Add Access Control Mapping
+    // 5. Handle Add / Update RBAC Role Mapping (Admin Only)
     const addRoleBtn = document.getElementById("add-role-mapping-btn");
     if (addRoleBtn) {
-      addRoleBtn.addEventListener("click", () => {
+      addRoleBtn.addEventListener("click", async () => {
+        if (!app.isAdmin()) return;
         const emailInput = document.getElementById("new-role-email");
         const selectRole = document.getElementById("new-role-select");
         const email = emailInput.value.trim().toLowerCase();
 
-        if (!email) {
+        if (!email || !email.includes("@")) {
           alert("Por favor, digite um e-mail válido.");
           return;
         }
 
-        app.requestAdminAuthorization("Adicionar Usuário ao Controle de Acesso", async () => {
-          try {
-            if (!app.settings.user_roles) app.settings.user_roles = {};
-            app.settings.user_roles[email] = selectRole.value;
-            await app.save({ syncSettings: true });
-            alert(`Perfil de acesso para ${email} adicionado com sucesso!`);
-            appInstance.renderActivePage();
-          } catch (err) {
-            alert("Erro ao adicionar perfil: " + err.message);
-          }
-        });
+        addRoleBtn.disabled = true;
+        try {
+          if (!app.settings.user_roles) app.settings.user_roles = {};
+          app.settings.user_roles[email] = selectRole.value;
+          await app.save({ syncSettings: true, settingsKeys: ["user_roles"] });
+          alert(`Perfil de acesso para ${email} salvo com sucesso!`);
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Erro ao salvar perfil: " + err.message);
+        } finally {
+          addRoleBtn.disabled = false;
+        }
       });
     }
 
-    // 8. Handle Remove Access Control Mapping
-    const removeRoleBtns = document.querySelectorAll(".remove-role-btn");
-    removeRoleBtns.forEach(btn => {
-      btn.addEventListener("click", (e) => {
+    // 6. Handle Remove RBAC Role Mapping (Admin Only)
+    document.querySelectorAll(".remove-role-btn").forEach(btn => {
+      btn.addEventListener("click", async (e) => {
+        if (!app.isAdmin()) return;
         const email = e.currentTarget.getAttribute("data-email");
-
-        app.requestAdminAuthorization("Remover Usuário do Controle de Acesso", async () => {
-          try {
-            if (app.settings.user_roles && app.settings.user_roles[email]) {
-              delete app.settings.user_roles[email];
-              await app.save({ syncSettings: true });
-              alert(`Perfil de acesso para ${email} removido.`);
-              appInstance.renderActivePage();
-            }
-          } catch (err) {
-            alert("Erro ao excluir perfil: " + err.message);
+        if (!confirm(`Remover o mapeamento de papel para ${email}? (O usuário voltará ao papel padrão.)`)) return;
+        try {
+          if (app.settings.user_roles && app.settings.user_roles[email]) {
+            delete app.settings.user_roles[email];
+            await app.save({ syncSettings: true, settingsKeys: ["user_roles"] });
+            alert(`Perfil de acesso para ${email} removido.`);
+            appInstance.renderActivePage();
           }
-        });
+        } catch (err) {
+          alert("Erro ao remover perfil: " + err.message);
+        }
       });
     });
 
-    // 9. Handle Reset Database
+    // 7. Handle Reset Database (Admin Only, typed confirmation, preserves user_roles)
     const resetBtn = document.getElementById("reset-database-btn");
     if (resetBtn) {
-      resetBtn.addEventListener("click", () => {
-        app.requestAdminAuthorization("Redefinir Banco de Dados (Reset Geral)", async () => {
-          if (confirm("ATENÇÃO: Você tem certeza de que deseja redefinir o banco de dados?\n\nEsta ação apagará todas as contas, transações e categorias atuais do navegador, do OneDrive e do Supabase para iniciar do zero. Essa operação não pode ser desfeita!")) {
-            if (confirm("Confirmação final: Deseja realmente zerar o banco de dados?")) {
-              try {
-                await app.storage.clearDatabase();
-                await app.init(); // Reload app state from clean DB
-                appInstance.updateWelcomeText();
-                alert("Banco de dados redefinido com sucesso! O aplicativo agora está limpo para seus lançamentos reais.");
-                window.location.hash = "#help"; // Redirect to Help tutorial!
-              } catch (err) {
-                alert(err.message);
-              }
-            }
+      resetBtn.addEventListener("click", async () => {
+        if (!app.isAdmin()) return;
+        const revokeCb = document.getElementById("reset-revoke-mcp-checkbox");
+        const revokeMcpTokens = Boolean(revokeCb && revokeCb.checked);
+
+        const warningExtra = revokeMcpTokens
+          ? "\n• Todas as chaves MCP do Meta Muse também serão REVOGADAS."
+          : "\n• Suas chaves MCP do Meta Muse e usuários/perfis serão mantidos.";
+
+        const typed = prompt(
+          `ATENÇÃO: Esta ação apagará permanentemente todas as contas, categorias, transações, lotes e cenários.${warningExtra}\n\nDigite RESETAR para confirmar:`
+        );
+        if (typed !== "RESETAR") {
+          if (typed !== null) alert("Reset cancelado: o texto digitado não corresponde a RESETAR.");
+          return;
+        }
+
+        resetBtn.disabled = true;
+        try {
+          await app.storage.clearDatabase({ revokeMcpTokens });
+          if (revokeMcpTokens) {
+            state.mcpTokensLoaded = false;
+            state.mcpTokensLoading = false;
+            state.mcpNewTokenReveal = null;
           }
-        });
+          await app.init();
+          appInstance.updateWelcomeText();
+          appInstance.updateTasksBadge();
+          alert("Dados financeiros zerados com sucesso! O aplicativo está pronto para uso.");
+          window.location.hash = "#help";
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          resetBtn.disabled = false;
+        }
       });
     }
 
-    // User list lazy loader (Admin Only)
-    if (app.userRole === 'admin' && app.storage.isSupabaseConnected() && !state.usersListLoaded) {
-      state.usersList = [];
+    // 8. Cloud Users List Lazy Loader (Admin Only, race-safe with error/retry)
+    if (app.isAdmin() && app.storage.isSupabaseConnected() && !state.usersListLoaded && !state.usersListLoading) {
+      const reqSeq = (state.usersListReqSeq || 0) + 1;
+      state.usersListReqSeq = reqSeq;
+      state.usersListLoading = true;
+      state.usersListError = null;
       app.storage.getUsersList().then(users => {
+        if (state.usersListReqSeq !== reqSeq || !app.storage.isSupabaseConnected()) return;
         state.usersList = users;
         state.usersListLoaded = true;
-        appInstance.renderActivePage();
+        state.usersListLoading = false;
+        if (state.currentTab === 'settings') appInstance.renderActivePage();
       }).catch(err => {
+        if (state.usersListReqSeq !== reqSeq || !app.storage.isSupabaseConnected()) return;
         console.error("Falha ao ler lista de usuários do Supabase:", err);
-        state.usersListLoaded = true; // Define true para evitar loops de erro
+        state.usersListError = err.message || "Falha ao carregar usuários cadastrados.";
+        state.usersListLoaded = true;
+        state.usersListLoading = false;
+        if (state.currentTab === 'settings') appInstance.renderActivePage();
       });
     }
 
-    // 9.5 Self-Service Meta Muse IA (MCP) Keys Management
+    const btnRetryUsersList = document.getElementById("btn-retry-users-list");
+    if (btnRetryUsersList) {
+      btnRetryUsersList.addEventListener("click", () => {
+        state.usersListLoaded = false;
+        state.usersListLoading = false;
+        state.usersListError = null;
+        appInstance.renderActivePage();
+      });
+    }
+
+    // 9. Self-Service Meta Muse IA (MCP) Keys Management
     const copyToClipboard = async (text, successMsg) => {
       try {
         if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -998,8 +876,7 @@ class SettingsPage {
       });
     }
 
-    const revokeMcpBtns = document.querySelectorAll(".revoke-mcp-token-btn");
-    revokeMcpBtns.forEach(btn => {
+    document.querySelectorAll(".revoke-mcp-token-btn").forEach(btn => {
       btn.addEventListener("click", async () => {
         const tokenId = btn.getAttribute("data-token-id");
         const tokenLabel = btn.getAttribute("data-token-label") || "esta chave";
@@ -1023,11 +900,12 @@ class SettingsPage {
       });
     });
 
-    // 10. Handle Signup Form Submit (Create New User)
+    // 10. Handle Signup Form Submit (Admin Only — Edge Function admin-create-user)
     const signupForm = document.getElementById("settings-signup-form");
     if (signupForm) {
-      signupForm.addEventListener("submit", (e) => {
+      signupForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (!app.isAdmin()) return;
         const email = document.getElementById("signup-email").value.trim().toLowerCase();
         const password = document.getElementById("signup-password").value;
         const role = document.getElementById("signup-role").value;
@@ -1037,65 +915,58 @@ class SettingsPage {
           return;
         }
 
-        app.requestAdminAuthorization("Cadastrar Novo Usuário na Nuvem", async () => {
-          const submitBtn = signupForm.querySelector("button[type='submit']");
-          const originalText = submitBtn.textContent;
-          submitBtn.textContent = "Processando...";
-          submitBtn.setAttribute("disabled", "true");
+        const submitBtn = signupForm.querySelector("button[type='submit']");
+        const originalText = submitBtn.textContent;
+        submitBtn.textContent = "Criando usuário...";
+        submitBtn.setAttribute("disabled", "true");
 
-          try {
-            // 1. Sign up credential in Supabase Auth
-            await app.storage.signUpUser(email, password);
-
-            // 2. Map user role in settings
-            if (!app.settings.user_roles) app.settings.user_roles = {};
-            app.settings.user_roles[email] = role;
-            await app.save({ syncSettings: true });
-
-            alert(`Usuário ${email} cadastrado com sucesso na nuvem com papel de ${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}!`);
-            
-            // Clean inputs and reload list
-            signupForm.reset();
-            state.usersListLoaded = false; // Força recarregar lista
-            appInstance.renderActivePage();
-          } catch (err) {
-            alert("Falha ao cadastrar usuário na nuvem: " + err.message);
-          } finally {
-            submitBtn.textContent = originalText;
-            submitBtn.removeAttribute("disabled");
-          }
-        });
+        try {
+          await app.storage.signUpUser(email, password, role);
+          await app.init();
+          alert(`Usuário ${email} criado com sucesso com perfil de ${role === 'admin' ? 'Administrador' : (role === 'editor' ? 'Editor' : 'Leitor')}!`);
+          signupForm.reset();
+          state.usersListLoaded = false;
+          state.usersListLoading = false;
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Falha ao cadastrar usuário na nuvem: " + err.message);
+        } finally {
+          submitBtn.textContent = originalText;
+          submitBtn.removeAttribute("disabled");
+        }
       });
     }
 
-    // Handle Delete User Click
-    const deleteUserBtns = document.querySelectorAll(".delete-cloud-user-btn");
-    deleteUserBtns.forEach(btn => {
-      btn.addEventListener("click", () => {
+    // 11. Handle Delete User Click (Admin Only, typed confirmation, no UAC)
+    document.querySelectorAll(".delete-cloud-user-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        if (!app.isAdmin()) return;
         const userId = btn.getAttribute("data-user-id");
         const userEmail = btn.getAttribute("data-user-email");
 
-        if (confirm(`Tem certeza que deseja excluir permanentemente o usuário ${userEmail} do Supabase? ele perderá acesso imediatamente.`)) {
-          app.requestAdminAuthorization("Excluir Usuário do Supabase", async () => {
-            try {
-              // 1. Deletar do Auth do Supabase via RPC
-              await app.storage.deleteUser(userId);
+        if (!confirm(`Tem certeza que deseja excluir permanentemente o usuário ${userEmail}?\nEle perderá acesso imediato (inclusive no Meta Muse). Os lançamentos financeiros compartilhados serão preservados.`)) {
+          return;
+        }
 
-              // 2. Remover do mapeamento de roles
-              if (app.settings.user_roles) {
-                delete app.settings.user_roles[userEmail.toLowerCase().trim()];
-                await app.save({ syncSettings: true });
-              }
+        btn.disabled = true;
+        try {
+          await app.storage.deleteUser(userId);
+          if (app.settings.user_roles && app.settings.user_roles[userEmail.toLowerCase().trim()]) {
+            delete app.settings.user_roles[userEmail.toLowerCase().trim()];
+            await app.save({ syncSettings: true, settingsKeys: ["user_roles"] });
+          } else {
+            await app.init();
+          }
 
-              alert(`Usuário ${userEmail} excluído com sucesso!`);
-              state.usersListLoaded = false; // Força recarregar lista
-              state.mcpTokensLoaded = false;
-              state.mcpTokensLoading = false;
-              appInstance.renderActivePage();
-            } catch (err) {
-              alert("Erro ao excluir usuário: " + err.message);
-            }
-          });
+          alert(`Usuário ${userEmail} excluído com sucesso!`);
+          state.usersListLoaded = false;
+          state.usersListLoading = false;
+          state.mcpTokensLoaded = false;
+          state.mcpTokensLoading = false;
+          appInstance.renderActivePage();
+        } catch (err) {
+          alert("Erro ao excluir usuário: " + err.message);
+          btn.disabled = false;
         }
       });
     });

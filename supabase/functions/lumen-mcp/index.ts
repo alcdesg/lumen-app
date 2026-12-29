@@ -193,9 +193,51 @@ const monthSchema = z
   .string()
   .regex(/^\d{4}-\d{2}$/, 'Use mês no formato "AAAA-MM" (ex.: "2026-05").');
 
-const memberSchema = z.enum(["Paula", "Alcides", "Casal"]);
+const memberSchema = z.string().min(1).max(40);
 const statusSchema = z.enum(["planned", "confirmed"]);
 const categoryTypeSchema = z.enum(["income", "expense"]);
+
+const LUMEN_MCP_INSTRUCTIONS = [
+  "Você está conectado ao Lumen — Controlador Financeiro Pessoal (fluxo de caixa diário + horizonte de 30 dias).",
+  "REGRAS DE OURO PARA ORGANIZAR OS DADOS:",
+  "1. Antes de criar contas/categorias ou lançar, consulte list_accounts_and_categories para reutilizar os nomes já cadastrados sem duplicar.",
+  "2. Cartões de crédito e contas fixas funcionam como séries recorrentes mensais agrupadas por (descrição, responsável, categoria, conta, tipo). Sempre chame list_recurring_series primeiro para obter o series_key exato.",
+  "3. Compras parceladas (Nx): use plan_or_apply_installments primeiro com dry_run: true, mostre o resumo mês a mês ao usuário e só chame com dry_run: false após confirmação.",
+  "4. Conciliação bancária: sempre chame reconcile_account_balance com dry_run: true primeiro. Se houver pendências vencidas (overdue_planned_items), avise o usuário antes de aplicar o Ajuste de Conciliação (dry_run: false).",
+  "5. Proteção de histórico: nunca passe allow_confirmed: true sem confirmação explícita do usuário; sempre confirme antes de chamar soft_delete_transaction.",
+  "6. Consultas de gastos/totais: use search_transactions (que já devolve total_income, total_expense e by_category em centavos exatos) em vez de somar manualmente.",
+  "7. Em dúvida sobre metodologia ou fluxos do Lumen, consulte a tool get_lumen_guide.",
+].join("\n");
+
+const LUMEN_PLAYBOOK_GUIDE = {
+  methodology: {
+    decision_margin: "Menor saldo consolidado projetado nos próximos 30 dias. Se positivo, é a folga segura para gastar/poupar hoje; se negativo, indica estouro futuro.",
+    status_rules: "Use 'planned' para previsões futuras (salários, faturas, boletos) e 'confirmed' quando efetivado no banco. Lançamentos novos <= hoje nascem 'confirmed'; futuros nascem 'planned'.",
+    append_only_audit: "Nenhuma edição ou exclusão apaga histórico: tudo cria versão N+1 auditável e restaurável via restore_transaction.",
+  },
+  workflows: {
+    credit_cards_and_installments: [
+      "Mantenha 1 série mensal por cartão + responsável (ex.: 'Nubank' Casal, 'Santander' Paula) na categoria 'Cartão de Crédito'.",
+      "Chame list_recurring_series(query='nome do cartão') para obter o series_key.",
+      "Para compra parcelada em Nx, rode plan_or_apply_installments(..., dry_run: true), apresente o resumo mês a mês e só grave com dry_run: false após aprovação.",
+      "Para reajustar vários meses de uma fatura, use update_recurring_batch.",
+    ],
+    bank_reconciliation: [
+      "Quando o saldo do Lumen divergir do aplicativo do banco, chame reconcile_account_balance(account_name, real_balance, dry_run: true).",
+      "Verifique overdue_planned_items: muitas vezes a diferença é apenas uma conta vencida ainda 'planned' que deve ser confirmada com confirm_transaction.",
+      "Se ainda restar diferença real, peça confirmação e chame dry_run: false para criar um 'Ajuste de Conciliação' confirmado (isolado dos gráficos de gastos).",
+    ],
+    scenarios: [
+      "Use cenários para simular projetos/compras grandes (ex.: viagem, troca de carro) sem sujar o fluxo real.",
+      "Somente quando decidido, promova itens rascunho com promote_scenario_items.",
+    ],
+  },
+  safety_rules: [
+    "Sempre informe valores positivos em reais nas tools de escrita — o sinal (+/-) é aplicado automaticamente conforme o tipo da categoria.",
+    "Respeite a trava de itens 'confirmed': só envie allow_confirmed: true após aprovação explícita do usuário.",
+    "Usuários 'viewer' têm acesso somente leitura; contas privadas (allowed_emails) são filtradas automaticamente.",
+  ],
+};
 
 const READ_ANNOTATIONS = {
   readOnlyHint: true,
@@ -217,14 +259,30 @@ const DESTRUCTIVE_ANNOTATIONS = {
 };
 
 function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): McpServer {
-  const server = new McpServer({
-    name: "lumen-financial-controller",
-    version: "1.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "lumen-financial-controller",
+      version: "1.3.0",
+    },
+    {
+      instructions: LUMEN_MCP_INSTRUCTIONS,
+    },
+  );
 
   // --------------------------------------------------------------------------
-  // 1. Identity (1 tool)
+  // 1. Identity & Playbook (2 tools)
   // --------------------------------------------------------------------------
+  server.registerTool(
+    "get_lumen_guide",
+    {
+      title: "Guia de uso e boas práticas do Lumen",
+      description:
+        "Retorna o playbook operacional completo do Lumen (metodologia de margem de decisão, organização de cartões/parcelamentos Nx, conciliação bancária, cenários e regras de segurança).",
+      inputSchema: z.object({}),
+      annotations: READ_ANNOTATIONS,
+    },
+    () => okResult(LUMEN_PLAYBOOK_GUIDE),
+  );
   server.registerTool(
     "whoami",
     {
@@ -357,7 +415,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         category_name: z.string().optional().describe("Filtrar por nome parcial da categoria."),
         type: categoryTypeSchema.optional().describe("Filtrar por 'income' (receitas) ou 'expense' (despesas)."),
         status: statusSchema.optional().describe("Filtrar por 'planned' ou 'confirmed'."),
-        member: memberSchema.optional().describe("Filtrar por 'Paula', 'Alcides' ou 'Casal'."),
+        member: memberSchema.optional().describe("Filtrar por responsável (ex.: 'Casal', 'Paula', 'Alcides')."),
         query: z.string().optional().describe("Texto parcial na descrição."),
         limit: z
           .number()
@@ -396,7 +454,10 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         if (args.type === "income") txs = txs.filter((t) => t.amount > 0);
         if (args.type === "expense") txs = txs.filter((t) => t.amount < 0);
         if (args.status) txs = txs.filter((t) => t.status === args.status);
-        if (args.member) txs = txs.filter((t) => t.member === args.member);
+        if (args.member) {
+          const needleMember = normalizeName(args.member);
+          txs = txs.filter((t) => normalizeName(t.member) === needleMember);
+        }
         if (args.query) {
           const needle = normalizeName(args.query);
           txs = txs.filter((t) => normalizeName(t.description).includes(needle));
@@ -782,7 +843,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
         status: statusSchema
           .optional()
           .describe("Opcional: 'planned' ou 'confirmed'. Padrão: confirmed se <= hoje, senão planned."),
-        member: memberSchema.optional().describe("Responsável: 'Paula', 'Alcides' ou 'Casal'. Padrão: 'Casal'."),
+        member: memberSchema.optional().describe("Responsável (ex.: 'Casal', 'Paula', 'Alcides'). Padrão: 'Casal'."),
       }),
       annotations: WRITE_ANNOTATIONS,
     },
@@ -817,7 +878,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
           .optional()
           .describe("Opcional para desambiguar categorias homônimas."),
         status: statusSchema.optional().describe("Novo status ('planned' ou 'confirmed')."),
-        member: memberSchema.optional().describe("Novo responsável ('Paula', 'Alcides' ou 'Casal')."),
+        member: memberSchema.optional().describe("Novo responsável (ex.: 'Casal', 'Paula', 'Alcides')."),
         allow_confirmed: z
           .boolean()
           .optional()
@@ -941,7 +1002,7 @@ function buildLumenMcpServer(actor: ActorContext, supabase: SupabaseClient): Mcp
               category_id: z.string().optional(),
               category_name: z.string().optional(),
               category_type: categoryTypeSchema.optional(),
-              status: statusSchema.optional().describe("Padrão: 'planned'."),
+              status: statusSchema.optional().describe("Padrão: 'confirmed' se <= hoje, senão 'planned'."),
               member: memberSchema.optional().describe("Padrão: 'Casal'."),
             }),
           )

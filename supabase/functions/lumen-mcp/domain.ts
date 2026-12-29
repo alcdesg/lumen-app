@@ -23,7 +23,7 @@ import {
 // Types
 // ============================================================================
 
-export type MemberName = "Paula" | "Alcides" | "Casal";
+export type MemberName = string;
 export type CategoryType = "income" | "expense";
 export type TransactionStatus = "planned" | "confirmed";
 
@@ -252,19 +252,26 @@ export function getTodaySaoPaulo(): string {
 }
 
 export function normalizeMember(member?: string | null): MemberName {
-  if (!member) return "Casal";
-  const norm = normalizeName(member);
+  const clean = String(member || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "Casal";
+  const norm = normalizeName(clean);
   if (norm === "paula") return "Paula";
   if (norm === "alcides") return "Alcides";
-  if (norm === "casal") return "Casal";
-  throw new DomainError(`Responsável inválido "${member}". Use "Paula", "Alcides" ou "Casal".`);
+  if (norm === "casal" || norm === "compartilhado") return "Casal";
+  if (clean.length > 40) {
+    throw new DomainError("Nome do responsável deve ter no máximo 40 caracteres.");
+  }
+  return clean;
 }
 
 function normalizeMemberSafe(member?: string | null): MemberName {
-  const norm = normalizeName(member);
+  const clean = String(member || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "Casal";
+  const norm = normalizeName(clean);
   if (norm === "paula") return "Paula";
   if (norm === "alcides") return "Alcides";
-  return "Casal";
+  if (norm === "casal" || norm === "compartilhado") return "Casal";
+  return clean.slice(0, 40);
 }
 
 function validateAmountMatchesCategory(amount: number, category: CategoryRow): void {
@@ -1315,6 +1322,8 @@ export async function restoreTransactionOp(
       `Lançamento "${input.transaction_id}" não encontrado na lixeira (ou conta inativa/sem permissão).`,
     );
   }
+  // Parity with LumenApp.restoreTransaction: verify category is still active before restoring
+  resolveCategory(state.categories, { category_id: trashed.category_id }, { requireActive: true });
 
   const { updated } = await commitTransactionBatchRpc(
     supabase,
@@ -1426,6 +1435,7 @@ export async function updateRecurringBatchOp(
     });
   }
 
+  const todayStr = getTodaySaoPaulo();
   const rpcCreations: RpcCreationPayload[] = [];
   for (const cr of creations) {
     const desc = String(cr.description || "").trim();
@@ -1457,7 +1467,7 @@ export async function updateRecurringBatchOp(
       description: desc,
       amount: signedAmount,
       date: cr.date,
-      status: cr.status ?? "planned",
+      status: cr.status ?? (cr.date <= todayStr ? "confirmed" : "planned"),
       member: normalizeMember(cr.member),
     });
   }

@@ -29,13 +29,16 @@ class TasksPage {
         const sign = t.amount > 0 ? '+' : '-';
         const formattedDate = t.date.split('-').reverse().join('/');
 
+        const memberName = t.member || 'Casal';
         let memberBadge = '';
-        if (t.member === 'Paula') {
+        if (memberName === 'Paula') {
           memberBadge = `<span class="badge" style="background-color:hsla(320, 80%, 60%, 0.15); color:hsl(320, 80%, 75%); border:1px solid hsla(320, 80%, 60%, 0.25);">Paula</span>`;
-        } else if (t.member === 'Alcides') {
+        } else if (memberName === 'Alcides') {
           memberBadge = `<span class="badge" style="background-color:hsla(200, 85%, 55%, 0.15); color:hsl(200, 85%, 70%); border:1px solid hsla(200, 85%, 55%, 0.25);">Alcides</span>`;
-        } else {
+        } else if (memberName === 'Casal') {
           memberBadge = `<span class="badge" style="background-color:var(--bg-base); color:var(--text-secondary); border:1px solid var(--border-color);">Casal</span>`;
+        } else {
+          memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(memberName)}</span>`;
         }
 
         pendingRows += `
@@ -49,7 +52,7 @@ class TasksPage {
               ${sign}${formattedAmount}
             </td>
             <td class="row-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
-              ${app.userRole !== 'viewer' ? `
+              ${app.canEdit() ? `
                 <button class="btn btn-primary resolve-confirm-btn" style="padding: 4px 8px; font-size: 11px;" title="Confirmar realização">
                   Confirmar
                 </button>
@@ -117,13 +120,16 @@ class TasksPage {
         const sign = t.amount > 0 ? '+' : '-';
         const formattedDate = t.date.split('-').reverse().join('/');
 
+        const memberName = t.member || 'Casal';
         let memberBadge = '';
-        if (t.member === 'Paula') {
+        if (memberName === 'Paula') {
           memberBadge = `<span class="badge" style="background-color:hsla(320, 80%, 60%, 0.15); color:hsl(320, 80%, 75%); border:1px solid hsla(320, 80%, 60%, 0.25);">Paula</span>`;
-        } else if (t.member === 'Alcides') {
+        } else if (memberName === 'Alcides') {
           memberBadge = `<span class="badge" style="background-color:hsla(200, 85%, 55%, 0.15); color:hsl(200, 85%, 70%); border:1px solid hsla(200, 85%, 55%, 0.25);">Alcides</span>`;
-        } else {
+        } else if (memberName === 'Casal') {
           memberBadge = `<span class="badge" style="background-color:var(--bg-base); color:var(--text-secondary); border:1px solid var(--border-color);">Casal</span>`;
+        } else {
+          memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(memberName)}</span>`;
         }
 
         futureRows += `
@@ -137,7 +143,7 @@ class TasksPage {
               ${sign}${formattedAmount}
             </td>
             <td class="row-actions" style="display: flex; gap: 8px; justify-content: flex-end;">
-              ${app.userRole !== 'viewer' ? `
+              ${app.canEdit() ? `
                 <button class="btn btn-primary resolve-confirm-btn" style="padding: 4px 8px; font-size: 11px;" title="Confirmar realização antecipada">
                   Confirmar
                 </button>
@@ -280,7 +286,7 @@ class TasksPage {
           <div class="modal-header">
             <h3>Editar Previsão Futura</h3>
             <button class="close-modal-btn" id="close-edit-planned-btn">
-              <svg viewBox="0 0 24 24" width="24" height="24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 19 17.59 13.41 12 19 6.41z" fill="currentColor"/></svg>
+              <svg viewBox="0 0 24 24" width="24" height="24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z" fill="currentColor"/></svg>
             </button>
           </div>
           <form id="edit-planned-tx-form" class="modal-form">
@@ -490,7 +496,8 @@ class TasksPage {
         const tx = app.getActiveTransaction(txId);
 
         if (tx) {
-          const nextDate = FinancialEngine.addDays(tx.date, 7);
+          const baseDate = tx.date > today ? tx.date : today;
+          const nextDate = FinancialEngine.addDays(baseDate, 7);
           if (confirm(`Deseja adiar o vencimento de "${tx.description}" para ${nextDate.split('-').reverse().join('/')}?`)) {
             btn.disabled = true;
             try {

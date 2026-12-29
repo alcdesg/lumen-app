@@ -7,26 +7,40 @@ class PanelPage {
     const endDate = FinancialEngine.addDays(today, 30);
     const dailyBalances = FinancialEngine.calculateDailyBalances(app.accounts, activeTxs, today, endDate);
     
-    // 2. Compute KPIs
-    const kpis = FinancialEngine.calculateKPIs(dailyBalances, activeTxs, today);
+    // 2. Compute KPIs (filtering inactive accounts)
+    const kpis = FinancialEngine.calculateKPIs(dailyBalances, activeTxs, today, app.accounts);
+    const activeAccounts = (app.accounts || []).filter(a => a.is_active);
     
     const formattedMargin = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(kpis.decisionMargin));
     const formattedToday = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.cashToday);
     const formattedFuture = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.cashFuture);
     const formattedLowest = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(kpis.lowestBalance);
     
-    // 3. Render Decision Banner
+    // 3. Render Decision Banner (First-use empty state aware)
     let decisionHtml = '';
-    if (activeTxs.length === 0) {
+    if (activeAccounts.length === 0 && activeTxs.length === 0) {
       decisionHtml = `
         <div class="decision-statement">
-          <h3>Margem de Decisão ${HelpHint.render('O menor saldo projetado para o casal nos próximos 30 dias. Mostra quanto vocês podem gastar hoje sem estourar as contas futuras.')}</h3>
-          <h2 style="color: var(--text-secondary);">Aguardando Lançamentos</h2>
-          <p>Nenhuma movimentação foi encontrada. Cadastre suas contas, categorias e transações no menu lateral para visualizar sua margem de decisão e projeções financeiras.</p>
+          <h3>Margem de Decisão ${HelpHint.render('O menor saldo projetado nos próximos 30 dias. Mostra quanto vocês podem gastar hoje sem estourar as contas futuras.')}</h3>
+          <h2 style="color: var(--text-main);">Bem-vindo ao Lumen!</h2>
+          <p>Comece cadastrando sua primeira conta bancária e categorias para acompanhar o saldo diário e a margem de decisão de 30 dias.</p>
+          ${app.canEdit() ? `<a href="#accounts" class="btn btn-primary" style="display:inline-flex; margin-top: 12px; padding: 8px 16px; font-size: 12px; text-decoration: none;">Cadastrar Primeira Conta →</a>` : ''}
         </div>
         <div class="decision-margin-bubble">
           <div class="decision-margin-title">Disponível Hoje</div>
-          <div class="decision-margin-value" style="color: var(--text-muted);">---</div>
+          <div class="decision-margin-value" style="color: var(--text-muted);">R$ 0,00</div>
+        </div>
+      `;
+    } else if (activeTxs.length === 0) {
+      decisionHtml = `
+        <div class="decision-statement">
+          <h3>Margem de Decisão ${HelpHint.render('O menor saldo projetado nos próximos 30 dias. Mostra quanto vocês podem gastar hoje sem estourar as contas futuras.')}</h3>
+          <h2 style="color: var(--text-secondary);">Aguardando Lançamentos</h2>
+          <p>Suas contas já somam <strong>${formattedToday}</strong>. Registre receitas e despesas futuras (ou envie pelo Meta Muse IA) para ativar a projeção de 30 dias.</p>
+        </div>
+        <div class="decision-margin-bubble">
+          <div class="decision-margin-title">Saldo Inicial</div>
+          <div class="decision-margin-value ${kpis.cashToday >= 0 ? 'margin-positive' : 'margin-negative'}">${formattedToday}</div>
         </div>
       `;
     } else if (kpis.decisionMargin > 0) {
@@ -113,59 +127,82 @@ class PanelPage {
       txsHtml += `</div>`;
     }
 
-    // 5. Render Accounts Summary (with on-demand Conciliar Saldo trigger)
+    // 5. Render Accounts Summary (with empty-state CTA & clear Confirmed vs Consolidated balance)
     const canEdit = app.canEdit();
-    let accountsHtml = `<div class="acc-list">`;
-    app.accounts.filter(a => a.is_active).forEach(acc => {
-      const accTxs = activeTxs.filter(t => t.account_id === acc.id && t.date <= today);
-      const accCents = FinancialEngine.toCents(acc.initial_balance) +
-        accTxs.reduce((sum, t) => sum + FinancialEngine.toCents(t.amount), 0);
-      const accBalance = FinancialEngine.fromCents(accCents);
-      const formattedAccBal = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(accBalance);
-      
-      accountsHtml += `
-        <div class="acc-row-item" style="gap: 8px;">
-          <span class="acc-name">${escapeHtml(acc.name)}</span>
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <span class="acc-val ${accBalance >= 0 ? '' : 'amount-out'}">${formattedAccBal}</span>
-            ${canEdit ? `
-              <button type="button" class="btn btn-secondary panel-reconcile-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Conciliar saldo real do banco nesta conta" style="padding: 3px 8px; font-size: 10px; height: auto;">
-                Conciliar
-              </button>
-            ` : ''}
+    let accountsHtml = '';
+    if (activeAccounts.length === 0) {
+      accountsHtml = `
+        <div class="empty-state" style="padding: 24px 12px;">
+          <h4>Nenhuma conta cadastrada</h4>
+          <p style="margin-bottom: 12px;">Cadastre sua conta corrente ou reserva para controlar os saldos.</p>
+          ${canEdit ? `<a href="#accounts" class="btn btn-secondary" style="font-size: 12px; text-decoration: none;">+ Ir para Contas & Categorias</a>` : ''}
+        </div>
+      `;
+    } else {
+      accountsHtml = `<div class="acc-list">`;
+      activeAccounts.forEach(acc => {
+        const accTxs = activeTxs.filter(t => t.account_id === acc.id && t.date <= today);
+        const confirmedCents = FinancialEngine.toCents(acc.initial_balance) +
+          accTxs.filter(t => t.status === 'confirmed').reduce((sum, t) => sum + FinancialEngine.toCents(t.amount), 0);
+        const plannedOverdueCents = accTxs
+          .filter(t => t.status === 'planned')
+          .reduce((sum, t) => sum + FinancialEngine.toCents(t.amount), 0);
+        const confirmedBalance = FinancialEngine.fromCents(confirmedCents);
+        const consolidatedBalance = FinancialEngine.fromCents(confirmedCents + plannedOverdueCents);
+        const formattedConfirmed = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(confirmedBalance);
+        const formattedConsolidated = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(consolidatedBalance);
+
+        accountsHtml += `
+          <div class="acc-row-item" style="gap: 8px; align-items: center;">
+            <div>
+              <span class="acc-name">${escapeHtml(acc.name)}</span>
+              ${plannedOverdueCents !== 0 ? `<div style="font-size: 10px; color: var(--text-muted);">Consolidado c/ pendentes: ${formattedConsolidated}</div>` : ''}
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="acc-val ${confirmedBalance >= 0 ? '' : 'amount-out'}" title="Saldo confirmado hoje (base para conciliação bancária)">${formattedConfirmed}</span>
+              ${canEdit ? `
+                <button type="button" class="btn btn-secondary panel-reconcile-acc-btn" data-acc-id="${escapeHtml(acc.id)}" title="Conciliar saldo real do banco nesta conta" style="padding: 3px 8px; font-size: 10px; height: auto;">
+                  Conciliar
+                </button>
+              ` : ''}
+            </div>
+          </div>
+        `;
+      });
+      accountsHtml += `</div>`;
+    }
+
+    // 6. Calculate future flows (date > today and <= endDate) per member (supports dynamic members)
+    const futureTxs = activeTxs.filter(t => t.date > today && t.date <= endDate);
+    const memberFlows = new Map([
+      ['Paula', { income: 0, expense: 0, color: 'hsl(320, 80%, 60%)', label: 'Paula' }],
+      ['Alcides', { income: 0, expense: 0, color: 'hsl(200, 85%, 55%)', label: 'Alcides' }],
+      ['Casal', { income: 0, expense: 0, color: 'var(--text-muted)', label: 'Casal (Compartilhado)' }]
+    ]);
+
+    futureTxs.forEach(t => {
+      const mem = t.member || 'Casal';
+      if (!memberFlows.has(mem)) {
+        memberFlows.set(mem, { income: 0, expense: 0, color: 'var(--accent-primary)', label: mem });
+      }
+      const entry = memberFlows.get(mem);
+      if (t.amount > 0) entry.income += t.amount;
+      else entry.expense += Math.abs(t.amount);
+    });
+
+    const memberFlowCardsHtml = Array.from(memberFlows.values()).map(m => {
+      const fmtInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(m.income);
+      const fmtExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(m.expense);
+      return `
+        <div style="border-left: 3px solid ${m.color}; padding-left: 10px;">
+          <div style="font-weight: 600; font-size: 13px; color: var(--text-main); margin-bottom: 4px;">${escapeHtml(m.label)}</div>
+          <div style="display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--text-secondary);">
+            <span>Receitas: <strong style="color: var(--color-income);">${fmtInc}</strong></span>
+            <span>Despesas: <strong style="color: var(--color-expense);">${fmtExp}</strong></span>
           </div>
         </div>
       `;
-    });
-    accountsHtml += `</div>`;
-
-    // 6. Calculate future flows (date > today and <= endDate) per member
-    const futureTxs = activeTxs.filter(t => t.date > today && t.date <= endDate);
-    
-    let paulaIncome = 0, paulaExpense = 0;
-    let alcidesIncome = 0, alcidesExpense = 0;
-    let casalIncome = 0, casalExpense = 0;
-
-    futureTxs.forEach(t => {
-      const val = t.amount;
-      const mem = t.member || 'Casal';
-      if (val > 0) {
-        if (mem === 'Paula') paulaIncome += val;
-        else if (mem === 'Alcides') alcidesIncome += val;
-        else casalIncome += val;
-      } else {
-        if (mem === 'Paula') paulaExpense += Math.abs(val);
-        else if (mem === 'Alcides') alcidesExpense += Math.abs(val);
-        else casalExpense += Math.abs(val);
-      }
-    });
-
-    const fmtPaulaInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(paulaIncome);
-    const fmtPaulaExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(paulaExpense);
-    const fmtAlcSInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(alcidesIncome);
-    const fmtAlcSExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(alcidesExpense);
-    const fmtCasalInc = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(casalIncome);
-    const fmtCasalExp = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(casalExpense);
+    }).join('');
 
     // Calculate overdue tasks to show disclaimer
     const pendingTxsCount = app.getPendingPlannedTransactions(today).length;
@@ -466,7 +503,7 @@ class PanelPage {
           </div>
           
           <div class="section-card">
-            <h3>Saldos de Caixa</h3>
+            <h3>Saldos Confirmados por Conta</h3>
             ${accountsHtml}
           </div>
         </div>
@@ -479,36 +516,9 @@ class PanelPage {
           </div>
 
           <div class="section-card">
-            <h3>Fluxo Futuro por Membro (30d)</h3>
+            <h3>Fluxo Futuro por Responsável (30d)</h3>
             <div style="display: flex; flex-direction: column; gap: 14px; margin-top: 12px;">
-              
-              <!-- Paula -->
-              <div style="border-left: 3px solid hsl(320, 80%, 60%); padding-left: 10px;">
-                <div style="font-weight: 600; font-size: 13px; color: var(--text-main); margin-bottom: 4px;">Paula</div>
-                <div style="display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--text-secondary);">
-                  <span>Receitas: <strong style="color: var(--color-income);">${fmtPaulaInc}</strong></span>
-                  <span>Despesas: <strong style="color: var(--color-expense);">${fmtPaulaExp}</strong></span>
-                </div>
-              </div>
-
-              <!-- Alcides -->
-              <div style="border-left: 3px solid hsl(200, 85%, 55%); padding-left: 10px;">
-                <div style="font-weight: 600; font-size: 13px; color: var(--text-main); margin-bottom: 4px;">Alcides</div>
-                <div style="display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--text-secondary);">
-                  <span>Receitas: <strong style="color: var(--color-income);">${fmtAlcSInc}</strong></span>
-                  <span>Despesas: <strong style="color: var(--color-expense);">${fmtAlcSExp}</strong></span>
-                </div>
-              </div>
-
-              <!-- Casal -->
-              <div style="border-left: 3px solid var(--text-muted); padding-left: 10px;">
-                <div style="font-weight: 600; font-size: 13px; color: var(--text-main); margin-bottom: 4px;">Casal (Compartilhado)</div>
-                <div style="display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--text-secondary);">
-                  <span>Receitas: <strong style="color: var(--color-income);">${fmtCasalInc}</strong></span>
-                  <span>Despesas: <strong style="color: var(--color-expense);">${fmtCasalExp}</strong></span>
-                </div>
-              </div>
-
+              ${memberFlowCardsHtml}
             </div>
           </div>
         </div>

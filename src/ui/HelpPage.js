@@ -1,141 +1,125 @@
 class HelpPage {
   static render(app, state) {
     return `
-      <div class="panel-grid animate-fade-in" style="max-width: 900px; margin: 0 auto; gap: 24px;">
-        
-        <!-- Welcome Title -->
-        <div class="section-card" style="background: radial-gradient(100% 100% at 0% 0%, hsla(250, 84%, 67%, 0.1) 0%, rgba(15, 23, 42, 0) 100%);">
-          <h2 style="font-size:24px; margin-bottom: 8px;">Guia de Uso do Lumen</h2>
-          <p style="color:var(--text-secondary); font-size:14px; line-height:1.5;">
-            Bem-vindos ao Lumen! Este guia ajuda a entender a metodologia de projeções financeiras do aplicativo e as tecnologias que garantem a sincronização simultânea do casal.
+      <div class="help-container animate-fade-in" style="display: flex; flex-direction: column; gap: 24px; max-width: 960px; margin: 0 auto; padding-bottom: 40px;">
+
+        <!-- Header -->
+        <div class="section-card" style="background: linear-gradient(135deg, var(--bg-card) 0%, rgba(110, 68, 255, 0.08) 100%); border-color: var(--accent-primary-glow);">
+          <h2 style="font-size: 24px; color: var(--text-main); margin-bottom: 8px;">Guia do Usuário — Lumen</h2>
+          <p style="font-size: 13px; color: var(--text-secondary); line-height: 1.6;">
+            O <strong>Lumen</strong> é um controlador financeiro pessoal com projeção diária de fluxo de caixa em horizonte de 30 dias,
+            integrado em tempo real ao <strong>Supabase Cloud</strong> e ao <strong>Meta Muse IA (MCP)</strong>.
           </p>
         </div>
 
-        <!-- 30-Day Decision Logic Cards -->
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
-          
-          <div class="section-card">
-            <h3 style="font-size:15px; color: var(--accent-secondary); margin-bottom: 12px; border:none; padding:0;">1. O que é a Margem de Decisão?</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              Diferente de sistemas de gastos passados, o Lumen calcula a sua <strong>Margem de Decisão</strong>. Ela é definida como o <strong>menor saldo projetado do casal nos próximos 30 dias</strong>.
-              <br><br>
-              • <strong>Margem Positiva (Verde)</strong>: Vocês podem gastar ou poupar até esse valor hoje, sabendo que as contas futuras não ficarão negativas.
-              <br>
-              • <strong>Margem Negativa (Vermelha)</strong>: O caixa vai estourar nos próximos dias. Evitem gastos não essenciais.
-            </p>
-          </div>
-
-          <div class="section-card">
-            <h3 style="font-size:15px; color: var(--accent-primary); margin-bottom: 12px; border:none; padding:0;">2. Planejado vs. Confirmado</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              O segredo do planejamento é lançar receitas e despesas futuras com o status de <strong>Planejado</strong> (salários, aluguel, energia, faturas).
-              <br><br>
-              À medida que as contas forem pagas ou os valores recebidos, alterem o status para <strong>Confirmado</strong>. Isso garante que a linha de projeção no calendário seja sempre realista e livre de distorções.
-            </p>
-          </div>
-
+        <!-- Primeiros Passos (Primeiro Uso / Banco Zerado) -->
+        <div class="section-card" style="border-left: 4px solid var(--accent-primary);">
+          <h3 style="margin-bottom: 12px;">🚀 Primeiros Passos (Começando do Zero)</h3>
+          <ol style="padding-left: 20px; font-size: 13px; color: var(--text-secondary); line-height: 1.75; display: flex; flex-direction: column; gap: 6px;">
+            <li><strong>Cadastre suas Contas e Categorias:</strong> acesse <a href="#accounts" style="color: var(--accent-secondary); font-weight: 600;">Contas & Categorias</a>, informe o saldo inicial real de cada conta bancária e crie suas categorias (como <em>Cartão de Crédito</em>, <em>Supermercado</em>, <em>Moradia</em> e <em>Salário</em>).</li>
+            <li><strong>Lance suas receitas e despesas previstas:</strong> clique em <strong>Nova Movimentação</strong> (topo direito) ou use <a href="#recurring" style="color: var(--accent-secondary); font-weight: 600;">Faturas & Recorrentes</a> para montar seus meses futuros rapidamente.</li>
+            <li><strong>Acompanhe sua Margem de Decisão:</strong> volte ao <a href="#panel" style="color: var(--accent-secondary); font-weight: 600;">Painel Lumen</a> para ver o menor saldo projetado nos próximos 30 dias — sua folga real para gastar ou investir hoje sem comprometer contas futuras.</li>
+            <li><strong>Conecte o Meta Muse IA (Opcional):</strong> gere sua chave pessoal em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações → Integração Meta Muse IA</a> para lançar gastos, parcelar compras e conciliar saldos direto pelo WhatsApp ou app do Muse.</li>
+          </ol>
         </div>
 
-        <!-- Supabase + History Details -->
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
-          
+        <!-- 2-column Grid: Core Workflows -->
+        <div class="help-grid-2">
+          <!-- Margem de Decisão & Painel -->
           <div class="section-card">
-            <h3 style="font-size:15px; color: var(--color-income); margin-bottom: 12px; border:none; padding:0;">3. Colaboração Real-Time & Nuvem</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              O Lumen utiliza o <strong>Supabase Cloud</strong> como fonte única de verdade.
-              <br><br>
-              • <strong>Atualização Sem Refresh</strong>: Lançamentos criados ou alterados por um membro aparecem instantaneamente na tela do outro.
-              <br>
-              • <strong>Indicador Online</strong>: A bolinha verde no topo mostra se ambos estão mexendo no sistema no mesmo momento.
-              <br>
-              • <strong>Isolamento de Sessão</strong>: O login é isolado por aba do navegador, permitindo múltiplos acessos e testes.
+            <h3 style="margin-bottom: 10px;">📊 Painel & Margem de Decisão</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              A <strong>Margem de Decisão</strong> calcula dia a dia o menor saldo consolidado nos próximos 30 dias:
             </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li><strong>Positiva (verde):</strong> valor seguro disponível hoje sem ficar no vermelho no mês.</li>
+              <li><strong>Negativa (vermelho):</strong> alerta antecipado da data e valor de um futuro estouro de caixa.</li>
+              <li><strong>Realizado vs Previsto:</strong> lançamentos até hoje nascem como <em>Confirmados</em>; datas futuras nascem como <em>Planejados</em>.</li>
+            </ul>
           </div>
 
+          <!-- Faturas & Parcelamentos Nx -->
           <div class="section-card">
-            <h3 style="font-size:15px; color: var(--color-expense); margin-bottom: 12px; border:none; padding:0;">4. Versionamento de Transações</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              Para garantir a rastreabilidade financeira do casal, <strong>nenhuma edição ou exclusão apaga dados anteriores</strong>.
-              <br><br>
-              Toda vez que vocês modificam um lançamento, a versão antiga é marcada como inativa e uma nova versão atualizada é salva. Vocês podem auditar toda essa trilha cronológica de edições na aba <strong>Auditoria & Versões</strong>.
+            <h3 style="margin-bottom: 10px;">💳 Faturas, Recorrentes & Parcelamentos (Nx)</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              Em <a href="#recurring" style="color: var(--accent-secondary); font-weight: 600;">Faturas & Recorrentes</a>, você atualiza cartões e contas fixas sem abrir mês por mês:
             </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li><strong>Grade Mensal:</strong> edite vários meses numa tela única, replique valores adiante ou adicione o próximo mês com 1 clique.</li>
+              <li><strong>Parcelamento Nx:</strong> informe o valor da parcela ou o total (dividido em centavos exatos) e o sistema soma nas faturas existentes e cria os meses futuros faltantes atomicamente.</li>
+              <li><strong>Proteção de histórico:</strong> meses já <em>Realizados</em> ficam travados por padrão contra edições acidentais.</li>
+            </ul>
           </div>
 
+          <!-- Conciliação Bancária -->
+          <div class="section-card">
+            <h3 style="margin-bottom: 10px;">⚖️ Conciliação Bancária (Grão Diário)</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              Quando o saldo do Lumen divergir do aplicativo do banco, clique em <strong>Conciliar</strong> no Painel ou em Contas:
+            </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li>O Lumen compara o saldo real apenas com lançamentos <strong>Confirmados</strong> até a data escolhida.</li>
+              <li>Se houver contas vencidas ainda <em>Planejadas</em>, o modal avisa antes para que você possa confirmá-las em <a href="#tasks" style="color: var(--accent-secondary); font-weight: 600;">Tarefas</a>.</li>
+              <li>Confirmando, grava um único <strong>Ajuste de Conciliação</strong> isolado dos gráficos de distribuição de gastos.</li>
+            </ul>
+          </div>
+
+          <!-- Integração Meta Muse IA (MCP) -->
+          <div class="section-card">
+            <h3 style="margin-bottom: 10px;">✨ Integração Meta Muse IA (MCP)</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              Cada usuário autenticado pode conectar seu próprio <strong>Meta Muse IA</strong> com autonomia em <a href="#settings" style="color: var(--accent-secondary); font-weight: 600;">Configurações</a>:
+            </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li>Gere uma chave pessoal (armazenada apenas como hash SHA-256), copie a URL MCP e o prompt pronto.</li>
+              <li>Cole a chave somente no <em>Secure Credentials Store</em> do Muse — a conexão fica salva na nuvem da Meta para todos os seus dispositivos.</li>
+              <li>Todas as ações via Muse respeitam seu perfil (Admin/Editor/Leitor), privacidade de contas e travas de segurança, aparecendo com selo <strong>✨ via Muse</strong> na Auditoria.</li>
+            </ul>
+          </div>
+
+          <!-- Cenários & Projetos -->
+          <div class="section-card">
+            <h3 style="margin-bottom: 10px;">🔭 Cenários & Projetos</h3>
+            <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 10px;">
+              Em <a href="#scenarios" style="color: var(--accent-secondary); font-weight: 600;">Cenários & Projetos</a>, simule viagens, reformas ou grandes compras em um espaço isolado:
+            </p>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li><strong>Justaposição sem contaminar o caixa:</strong> veja o impacto data a data sobre seu saldo real projetado.</li>
+              <li><strong>Promoção seletiva ou em lote:</strong> quando decidir executar, promova itens rascunho para o fluxo real congelando o valor orçado original.</li>
+            </ul>
+          </div>
+
+          <!-- Tarefas, CSV & Auditoria -->
+          <div class="section-card">
+            <h3 style="margin-bottom: 10px;">🛡️ Tarefas, Importação CSV & Auditoria</h3>
+            <ul style="padding-left: 18px; font-size: 12px; color: var(--text-secondary); line-height: 1.65;">
+              <li><strong>Tarefas:</strong> confirme lançamentos vencidos ajustando o valor final, ou adie em 7 dias a partir de hoje.</li>
+              <li><strong>Importar CSV:</strong> suba planilhas do Excel com detecção automática de duplicatas, vinculação com previstos e <strong>Reversão (Rollback)</strong> em 1 clique.</li>
+              <li><strong>Auditoria & Lixeira:</strong> nenhuma edição ou exclusão apaga histórico — tudo gera versão <code>v1 → v2</code> auditável e restaurável na Lixeira de Transações.</li>
+            </ul>
+          </div>
         </div>
 
-        <!-- Phase 2 Features: Recurring/Installments + Balance Reconciliation -->
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
-
-          <div class="section-card">
-            <h3 style="font-size:15px; color: var(--accent-secondary); margin-bottom: 12px; border:none; padding:0;">5. Faturas, Recorrentes & Parcelamentos</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              Na aba <strong>Faturas & Recorrentes</strong> vocês podem atualizar vários meses de um cartão ou conta fixa numa <strong>tela única</strong>, sem precisar editar mês a mês separadamente.
-              <br><br>
-              • <strong>Grade Mensal</strong>: edite os valores direto na tabela, replique reajustes adiante e salve tudo em um único lote (meses já Realizados ficam protegidos por cadeado destravável).
-              <br>
-              • <strong>Compra Parcelada (Nx)</strong>: informe o valor total ou da parcela, o cartão e o mês inicial — o sistema soma automaticamente nas faturas já cadastradas e cria os meses futuros faltantes.
-            </p>
-          </div>
-
-          <div class="section-card">
-            <h3 style="font-size:15px; color: var(--color-income); margin-bottom: 12px; border:none; padding:0;">6. Conciliação Manual de Saldo Bancário</h3>
-            <p style="font-size:13px; color: var(--text-secondary); line-height:1.6;">
-              No card <strong>Saldos de Caixa</strong> do Painel (ou em Contas & Categorias), clique em <strong>Conciliar</strong> sempre que quiser bater o saldo do Lumen com o extrato real do banco.
-              <br><br>
-              O sistema compara apenas contra lançamentos <strong>Confirmados</strong> até a data escolhida, avisa caso existam contas <strong>Planejadas</strong> vencidas, e cria um lançamento isolado de <strong>Ajuste de Conciliação</strong> (sem distorcer seus gráficos de despesas).
-            </p>
-          </div>
-
-        </div>
-
-        <!-- Passo a Passo Real Data setup -->
+        <!-- Perfis de Acesso & Segurança -->
         <div class="section-card">
-          <h3 style="font-size:16px; margin-bottom:16px; border-bottom:1px solid var(--border-color); padding-bottom:12px;">
-            🏁 Guia Passo a Passo: Começando com Seus Dados Reais
-          </h3>
-          
-          <div style="display:flex; flex-direction:column; gap:16px; font-size:13px; line-height:1.6; color:var(--text-secondary);">
-            
-            <div style="display:flex; gap:12px;">
-              <span style="font-weight:700; color:var(--accent-primary); font-size:15px;">Passo 1:</span>
-              <div>
-                <strong>Acessar o Ambiente Nuvem do Casal</strong><br>
-                Utilizem suas credenciais do Supabase para logar. Se o app estiver em "Modo de Demonstração" (Guest), naveguem em Configurações -> Zona de Perigo para conectar e sincronizar sua base definitiva.
-              </div>
+          <h3 style="margin-bottom: 10px;">🔐 Perfis de Acesso (RBAC) & Privacidade</h3>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; font-size: 12px; color: var(--text-secondary); line-height: 1.55;">
+            <div style="background: var(--bg-sidebar); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color);">
+              <strong style="color: var(--color-income);">Administrador</strong>
+              <p style="margin-top: 4px;">Acesso completo: gerencia usuários, papéis (RBAC), privacidade de contas restritas, revogação de emergência de chaves MCP e reset de dados.</p>
             </div>
-
-            <div style="display:flex; gap:12px;">
-              <span style="font-weight:700; color:var(--accent-primary); font-size:15px;">Passo 2:</span>
-              <div>
-                <strong>Cadastrar as Contas e Saldos Iniciais</strong><br>
-                Em <strong>Contas & Categorias</strong>, criem as carteiras ou caixas de destino (ex: Conta Itaú, Carteira Dinheiro, Reserva de Emergência) e digitem o saldo atual de hoje para cada uma.
-              </div>
+            <div style="background: var(--bg-sidebar); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color);">
+              <strong style="color: var(--color-warning);">Editor</strong>
+              <p style="margin-top: 4px;">Pode criar, editar, confirmar, conciliar, parcelar, importar CSV e gerenciar suas próprias chaves do Meta Muse nas contas autorizadas.</p>
             </div>
-
-            <div style="display:flex; gap:12px;">
-              <span style="font-weight:700; color:var(--accent-primary); font-size:15px;">Passo 3:</span>
-              <div>
-                <strong>Cadastrar Categorias Homogeneizadas</strong><br>
-                Naveguem na mesma página e insiram categorias (ex: Alimentação, Habitação, Lazer). Lembrem-se que o Lumen unifica automaticamente acentos e caixa alta/baixa para evitar duplicados.
-              </div>
+            <div style="background: var(--bg-sidebar); padding: 12px; border-radius: 8px; border: 1px solid var(--border-color);">
+              <strong style="color: var(--text-main);">Leitor (Viewer)</strong>
+              <p style="margin-top: 4px;">Acesso somente leitura (tanto no Web quanto no Meta Muse). Ideal para consulta sem risco de alterar o orçamento.</p>
             </div>
-
-            <div style="display:flex; gap:12px;">
-              <span style="font-weight:700; color:var(--accent-primary); font-size:15px;">Passo 4:</span>
-              <div>
-                <strong>Lançar Receitas e Despesas Previstas</strong><br>
-                Adicionem suas despesas e receitas mensais futuras como <strong>Planejado</strong>. Conforme os pagamentos ocorrerem, marquem como <strong>Confirmado</strong>. A Margem de Decisão do casal será calculada automaticamente!
-              </div>
-            </div>
-
           </div>
         </div>
 
       </div>
     `;
-  }
-
-  static initEvents(app, state, appInstance) {
-    // Read-only documentation page
   }
 }

@@ -24,8 +24,12 @@
   --color-income-bg: hsla(142, 69%, 58%, 0.08);
   --color-expense: hsl(350, 89%, 60%);
   --color-expense-bg: hsla(350, 89%, 60%, 0.08);
+  --color-expense-rgb: 244, 63, 94;
+  --color-warning: hsl(38, 92%, 50%);
+  --color-warning-bg: hsla(38, 92%, 50%, 0.14);
   
   /* Intensity Colors for Calendar */
+  --intensity-neutral: hsla(217, 33%, 16%, 0.35);
   --intensity-v-comfortable: hsla(142, 69%, 58%, 0.25);
   --intensity-comfortable: hsla(142, 69%, 58%, 0.12);
   --intensity-warning: hsla(38, 92%, 50%, 0.15);
@@ -62,7 +66,11 @@ body.light-theme {
   --color-income-bg: hsla(142, 69%, 40%, 0.1);
   --color-expense: hsl(350, 80%, 48%);
   --color-expense-bg: hsla(350, 89%, 50%, 0.1);
+  --color-expense-rgb: 220, 38, 70;
+  --color-warning: hsl(32, 95%, 40%);
+  --color-warning-bg: hsla(38, 92%, 50%, 0.16);
   
+  --intensity-neutral: hsla(210, 20%, 92%, 0.65);
   --intensity-v-comfortable: hsla(142, 69%, 58%, 0.35);
   --intensity-comfortable: hsla(142, 69%, 58%, 0.18);
   --intensity-warning: hsla(38, 92%, 50%, 0.22);
@@ -1969,9 +1977,11 @@ body.light-theme .mockup-header {
     font-size: 10px !important;
   }
 
-  /* Oculta as ações originais no topo do cabeçalho */
+  /* Mantém ações de cabeçalho visíveis no mobile (botão sync no topo + FAB flutuante) */
   .header-actions {
-    display: none !important;
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px !important;
   }
 
   /* 4. Corpo e Espaçamento de Telas */
@@ -2047,6 +2057,10 @@ body.light-theme .mockup-header {
     color: white !important;
   }
 
+  #global-add-tx-btn[hidden] {
+    display: none !important;
+  }
+
   #global-add-tx-btn svg {
     width: 24px !important;
     height: 24px !important;
@@ -2054,22 +2068,22 @@ body.light-theme .mockup-header {
     display: block !important;
   }
 
-  /* 7. Adaptação de Tabelas para Cards Mobile (Transactions & History) */
-  .table-card table,
-  .table-card thead,
-  .table-card tbody,
-  .table-card th,
-  .table-card td,
-  .table-card tr {
+  /* 7. Adaptação de Tabelas para Cards Mobile (somente tabela principal de Transações) */
+  .transactions-table-card table,
+  .transactions-table-card thead,
+  .transactions-table-card tbody,
+  .transactions-table-card th,
+  .transactions-table-card td,
+  .transactions-table-card tr {
     display: block !important;
     width: 100% !important;
   }
 
-  .table-card thead {
+  .transactions-table-card thead {
     display: none !important;
   }
 
-  .table-card tr {
+  .transactions-table-card tr {
     border: 1px solid var(--border-color);
     border-radius: var(--border-radius-lg);
     background: var(--bg-card);
@@ -2079,7 +2093,7 @@ body.light-theme .mockup-header {
     box-shadow: 0 4px 12px rgba(0,0,0,0.1);
   }
 
-  .table-card td {
+  .transactions-table-card td {
     padding: 8px 0 !important;
     border: none !important;
     display: flex !important;
@@ -2090,15 +2104,15 @@ body.light-theme .mockup-header {
   }
 
   /* Injeta a label respectiva para cada coluna usando nth-child */
-  .table-card td:nth-child(1)::before { content: "Data:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(2)::before { content: "Descrição:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(3)::before { content: "Categoria:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(4)::before { content: "Conta:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(5)::before { content: "Membro:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(6)::before { content: "Status:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
-  .table-card td:nth-child(7)::before { content: "Valor:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(1)::before { content: "Data:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(2)::before { content: "Descrição:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(3)::before { content: "Categoria:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(4)::before { content: "Conta:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(5)::before { content: "Responsável:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(6)::before { content: "Status:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
+  .transactions-table-card td:nth-child(7)::before { content: "Valor:"; font-weight: 600; color: var(--text-secondary); text-align: left; }
   
-  .table-card td.row-actions {
+  .transactions-table-card td.row-actions {
     justify-content: flex-end !important;
     margin-top: 10px !important;
     border-top: 1px solid var(--border-color) !important;
@@ -2106,41 +2120,63 @@ body.light-theme .mockup-header {
     gap: 12px !important;
   }
 
-  .table-card td.row-actions::before {
+  .transactions-table-card td.row-actions::before,
+  .transactions-table-card td.empty-state::before {
     display: none !important;
   }
 
+  .transactions-table-card td.empty-state {
+    display: block !important;
+    text-align: center !important;
+  }
+
   /* 8. Formulário de Filtros de Transações (Toolbar) */
-  .table-card > div[style*="display: flex"] {
+  .transactions-table-card > div[style*="display: flex"] {
     flex-direction: column !important;
     align-items: stretch !important;
     gap: 12px !important;
   }
 
-  .table-card > div[style*="display: flex"] > div {
+  .transactions-table-card > div[style*="display: flex"] > div {
     flex-wrap: wrap !important;
     gap: 8px !important;
     width: 100% !important;
   }
 
-  .table-card > div[style*="display: flex"] select,
-  .table-card > div[style*="display: flex"] input {
+  .transactions-table-card > div[style*="display: flex"] select,
+  .transactions-table-card > div[style*="display: flex"] input {
     flex-grow: 1 !important;
     width: 100% !important;
   }
 
-  /* 9. Ajuste de Telas de Contas e Categorias */
+  /* 9. Ajuste de Telas de Contas, Categorias, Recorrentes, Painel e Ajuda */
   .accounts-container,
-  .accounts-columns {
+  .accounts-columns,
+  .double-split,
+  .help-grid-2,
+  .recurring-picker-grid {
     grid-template-columns: 1fr !important;
     flex-direction: column !important;
+    gap: 12px !important;
+  }
+
+  .decision-card {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    padding: 20px !important;
     gap: 16px !important;
   }
 
+  .decision-statement h2 {
+    font-size: 22px !important;
+  }
+
   /* 10. Modais de Ação */
+  .modal-card,
   .modal-content {
     width: 95% !important;
     max-height: 90vh !important;
+    overflow-y: auto !important;
     padding: 20px !important;
     margin: 10px !important;
   }
@@ -2845,6 +2881,57 @@ body.light-theme .mockup-header {
 .end-balance-val {
   font-size: 13px;
 }
+
+/* Modal close button alias (ScenariosPage & dialogs) */
+.modal-close {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 24px;
+  line-height: 1;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: var(--transition-smooth);
+}
+
+.modal-close:hover {
+  background: var(--bg-card-hover);
+  color: var(--text-main);
+}
+
+/* Neutral empty-database calendar intensity */
+.calendar-day.intensity-neutral,
+.calendar-fortnight-card.intensity-neutral {
+  background-color: var(--intensity-neutral);
+  border-color: var(--border-color);
+}
+
+/* Responsive 2-column grid for HelpPage */
+.help-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+/* Responsive Recurring Series Picker */
+.recurring-picker-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(240px, 1.6fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+/* Ensure modals never clip vertically on short viewports */
+.modal-card {
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
 
 
 

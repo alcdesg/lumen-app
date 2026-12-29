@@ -1,18 +1,17 @@
 class TransactionsPage {
   static render(app, state) {
-    // 1. Initialize filters and sorting in state if missing
-    if (!state.txFilters) {
-      state.txFilters = {
-        search: '',
-        type: 'all',
-        account: 'all',
-        status: 'all',
-        member: 'all',
-        showTrash: false,
-        startDate: '',
-        endDate: ''
-      };
-    }
+    // 1. Defensively initialize filters and sorting in state (guarantees all keys exist)
+    state.txFilters = {
+      search: '',
+      type: 'all',
+      account: 'all',
+      status: 'all',
+      member: 'all',
+      showTrash: false,
+      startDate: '',
+      endDate: '',
+      ...(state.txFilters || {})
+    };
     if (!state.txSort) {
       state.txSort = {
         column: 'date',
@@ -109,6 +108,20 @@ class TransactionsPage {
       accountOptions += `<option value="${escapeHtml(acc.id)}" ${filters.account === acc.id ? 'selected' : ''}>${escapeHtml(acc.name)}</option>`;
     });
 
+    const memberOptions = app.getMemberOptions();
+    const memberFilterOptionsHtml = '<option value="all">Todos Responsáveis</option>' +
+      memberOptions.map(m => `<option value="${escapeHtml(m)}" ${filters.member === m ? 'selected' : ''}>${escapeHtml(m === 'Casal' ? 'Casal (Compartilhado)' : m)}</option>`).join('');
+    const editMemberOptionsHtml = memberOptions
+      .map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m === 'Casal' ? 'Casal (Compartilhado)' : m)}</option>`).join('');
+
+    // Build recurring series lookup so "Abrir série mensal" only shows on genuine recurring/card series
+    const seriesCountByKey = new Map();
+    if (!filters.showTrash) {
+      app.getRecurringSeries().forEach(s => {
+        seriesCountByKey.set(s.key, { count: s.count, isCard: normalizeName(s.categoryName).includes('cartao') });
+      });
+    }
+
     // 5. Render Table rows
     let tableRows = '';
     if (filteredTxs.length === 0) {
@@ -117,7 +130,7 @@ class TransactionsPage {
           <td colspan="8" class="empty-state">
             <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
             <h4>Nenhuma movimentação encontrada</h4>
-            <p>${filters.showTrash ? 'A lixeira está vazia.' : 'Tente ajustar os seus filtros de pesquisa.'}</p>
+            <p>${filters.showTrash ? 'A lixeira está vazia.' : 'Tente ajustar os seus filtros de pesquisa ou registre uma nova movimentação.'}</p>
           </td>
         </tr>
       `;
@@ -129,19 +142,22 @@ class TransactionsPage {
         const amountClass = t.amount > 0 ? 'amount-in' : 'amount-out';
         const sign = t.amount > 0 ? '+' : '-';
         const formattedDate = t.date.split('-').reverse().join('/');
+        const memberName = t.member || 'Casal';
 
-        // Member styling badge
+        // Member styling badge (supports any dynamic member name)
         let memberBadge = '';
-        if (t.member === 'Paula') {
+        if (memberName === 'Paula') {
           memberBadge = `<span class="badge" style="background-color:hsla(320, 80%, 60%, 0.15); color:hsl(320, 80%, 75%); border:1px solid hsla(320, 80%, 60%, 0.25);">Paula</span>`;
-        } else if (t.member === 'Alcides') {
+        } else if (memberName === 'Alcides') {
           memberBadge = `<span class="badge" style="background-color:hsla(200, 85%, 55%, 0.15); color:hsl(200, 85%, 70%); border:1px solid hsla(200, 85%, 55%, 0.25);">Alcides</span>`;
-        } else {
+        } else if (memberName === 'Casal') {
           memberBadge = `<span class="badge" style="background-color:var(--bg-base); color:var(--text-secondary); border:1px solid var(--border-color);">Casal</span>`;
+        } else {
+          memberBadge = `<span class="badge" style="background-color:rgba(110, 68, 255, 0.14); color:var(--accent-secondary); border:1px solid rgba(110, 68, 255, 0.28);">${escapeHtml(memberName)}</span>`;
         }
 
         let actionButtons = '';
-        if (app.userRole !== 'viewer') {
+        if (app.canEdit()) {
           if (filters.showTrash) {
             actionButtons = `
               <button class="btn-action-icon restore-tx-btn" title="Restaurar para a lista ativa" style="color: var(--color-income); cursor: pointer;">
@@ -150,10 +166,15 @@ class TransactionsPage {
             `;
           } else {
             const seriesKey = app.getRecurringSeriesKey(t);
+            const seriesInfo = seriesCountByKey.get(seriesKey);
+            const isReconcileAdj = normalizeName(cat.name) === 'ajuste de conciliacao';
+            const showSeriesBtn = !isReconcileAdj && seriesInfo && (seriesInfo.count >= 2 || seriesInfo.isCard);
             actionButtons = `
-              <button class="btn-action-icon open-series-tx-btn" data-series-key="${escapeHtml(seriesKey)}" title="Abrir série mensal (Faturas & Recorrentes)" style="color: var(--accent-secondary);">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
-              </button>
+              ${showSeriesBtn ? `
+                <button class="btn-action-icon open-series-tx-btn" data-series-key="${escapeHtml(seriesKey)}" title="Abrir série mensal (Faturas & Recorrentes)" style="color: var(--accent-secondary);">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M20 4H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/></svg>
+                </button>
+              ` : ''}
               <button class="btn-action-icon edit-tx-btn" title="Editar movimentação">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
               </button>
@@ -192,7 +213,7 @@ class TransactionsPage {
     };
 
     return `
-      <div class="table-card animate-fade-in" style="display:flex; flex-direction:column; gap:16px;">
+      <div class="table-card transactions-table-card animate-fade-in" style="display:flex; flex-direction:column; gap:16px;">
         
         <!-- Top Toolbar with Actions and Filters -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; padding: 4px 0;">
@@ -242,10 +263,7 @@ class TransactionsPage {
               </select>
 
               <select id="tx-filter-member" class="filter-select">
-                <option value="all" ${filters.member === 'all' ? 'selected' : ''}>Todos Responsáveis</option>
-                <option value="Casal" ${filters.member === 'Casal' ? 'selected' : ''}>Casal (Compartilhado)</option>
-                <option value="Paula" ${filters.member === 'Paula' ? 'selected' : ''}>Paula</option>
-                <option value="Alcides" ${filters.member === 'Alcides' ? 'selected' : ''}>Alcides</option>
+                ${memberFilterOptionsHtml}
               </select>
             </div>
           </div>
@@ -348,12 +366,17 @@ class TransactionsPage {
             </div>
 
             <div class="form-row">
-              <label for="edit-tx-member">Membro Responsável* ${HelpHint.render('Quem realizou ou é o responsável por este lançamento (Paula, Alcides ou Casal).', 'top')}</label>
+              <label for="edit-tx-member">Membro Responsável* ${HelpHint.render('Quem realizou ou é o responsável por este lançamento.', 'top')}</label>
               <select id="edit-tx-member" style="background: var(--bg-card); border: 1px solid var(--border-color); color: var(--text-main); padding: 8px 12px; border-radius: var(--border-radius-md); font-family: inherit; font-size: 13px;">
-                <option value="Casal">Casal (Compartilhado)</option>
-                <option value="Paula">Paula</option>
-                <option value="Alcides">Alcides</option>
+                ${editMemberOptionsHtml}
               </select>
+            </div>
+
+            <div id="edit-tx-confirmed-guard" style="display: none; padding: 10px 12px; border-radius: 6px; background: var(--color-warning-bg); border: 1px solid var(--color-warning); font-size: 12px; color: var(--color-warning);">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600;">
+                <input type="checkbox" id="edit-tx-allow-confirmed" style="width: 15px; height: 15px; accent-color: var(--color-warning);">
+                Este lançamento já está Confirmado (realizado). Confirmo que desejo editá-lo.
+              </label>
             </div>
 
             <div class="form-actions">
@@ -498,7 +521,7 @@ class TransactionsPage {
       });
     });
 
-    // Delete transaction action
+    // Delete transaction action (enforces allowConfirmed parity with MCP)
     const deleteBtns = document.querySelectorAll(".delete-tx-btn");
     deleteBtns.forEach(btn => {
       btn.addEventListener("click", async (e) => {
@@ -508,10 +531,15 @@ class TransactionsPage {
         const tx = app.getActiveTransaction(txId);
         if (!tx) return;
 
-        if (confirm(`Deseja realmente excluir "${tx.description}"? \nIsso moverá a movimentação para a lixeira.`)) {
+        const isConfirmed = tx.status === 'confirmed';
+        const promptMsg = isConfirmed
+          ? `⚠️ ATENÇÃO: "${tx.description}" (${tx.date.split('-').reverse().join('/')}) já está CONFIRMADO (realizado).\n\nDeseja realmente enviar este lançamento realizado para a lixeira?`
+          : `Deseja realmente excluir "${tx.description}"?\nIsso moverá a movimentação para a lixeira.`;
+
+        if (confirm(promptMsg)) {
           btn.disabled = true;
           try {
-            app.deleteTransaction(txId);
+            app.deleteTransaction(txId, { allowConfirmed: isConfirmed });
             await app.save();
 
             if (typeof appInstance.updateTasksBadge === 'function') {
@@ -648,7 +676,8 @@ class TransactionsPage {
         const name = prompt(`Criar Nova Categoria de ${labelType}:\nDigite o nome da categoria:`);
         if (name && name.trim()) {
           const cleanName = name.trim();
-          let cat = app.categories.find(c => c.name.toLowerCase() === cleanName.toLowerCase() && c.type === type);
+          const norm = normalizeName(cleanName);
+          let cat = app.categories.find(c => c.is_active && normalizeName(c.name) === norm && c.type === type);
           if (!cat) {
             try {
               cat = app.addCategory({ name: cleanName, type });
@@ -658,7 +687,6 @@ class TransactionsPage {
               return;
             }
           }
-          // Reload options and auto-select
           setEditType(type);
           const catSelect = document.getElementById('edit-tx-category');
           if (catSelect) {
@@ -707,10 +735,22 @@ class TransactionsPage {
         }
         catSelect.value = tx.category_id;
 
-        // Select member
+        // Select member (add dynamic option if absent)
         const memberSelect = document.getElementById("edit-tx-member");
         if (memberSelect) {
-          memberSelect.value = tx.member || 'Casal';
+          const memVal = tx.member || 'Casal';
+          if (!Array.from(memberSelect.options).some(o => o.value === memVal)) {
+            memberSelect.insertAdjacentHTML('beforeend', `<option value="${escapeHtml(memVal)}">${escapeHtml(memVal)}</option>`);
+          }
+          memberSelect.value = memVal;
+        }
+
+        // Show confirmed lock guard when editing an already confirmed transaction
+        const confirmedGuard = document.getElementById("edit-tx-confirmed-guard");
+        const allowConfirmedCb = document.getElementById("edit-tx-allow-confirmed");
+        if (confirmedGuard && allowConfirmedCb) {
+          allowConfirmedCb.checked = false;
+          confirmedGuard.style.display = tx.status === 'confirmed' ? 'block' : 'none';
         }
 
         // Open modal
@@ -750,6 +790,14 @@ class TransactionsPage {
         const category_id = document.getElementById("edit-tx-category").value;
         const member = document.getElementById("edit-tx-member").value;
 
+        const allowConfirmedCb = document.getElementById("edit-tx-allow-confirmed");
+        const allowConfirmed = Boolean(allowConfirmedCb && allowConfirmedCb.checked);
+        const origTx = app.getActiveTransaction(txId);
+        if (origTx && origTx.status === 'confirmed' && !allowConfirmed) {
+          alert("Marque a caixa de confirmação de desbloqueio para salvar alterações em um lançamento já Confirmado.");
+          return;
+        }
+
         const amount = currentEditType === 'income' ? amountInput : -amountInput;
         const submitBtn = editForm.querySelector('button[type="submit"]');
         submittingEdit = true;
@@ -764,7 +812,7 @@ class TransactionsPage {
             account_id,
             category_id,
             member
-          });
+          }, { allowConfirmed });
           await app.save();
           closeEdit();
 

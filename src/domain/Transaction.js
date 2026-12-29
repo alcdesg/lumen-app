@@ -11,6 +11,19 @@ class Transaction {
     return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
   }
 
+  static normalizeMember(member) {
+    const clean = String(member || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return 'Casal';
+    const norm = clean
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (norm === 'paula') return 'Paula';
+    if (norm === 'alcides') return 'Alcides';
+    if (norm === 'casal' || norm === 'compartilhado') return 'Casal';
+    return clean;
+  }
+
   static isValidCalendarDate(dateStr) {
     if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
       return false;
@@ -62,7 +75,7 @@ class Transaction {
     this.replaced_by_version = replaced_by_version !== undefined ? replaced_by_version : null;
     this.import_batch_id = import_batch_id !== undefined ? import_batch_id : null;
     this.parent_id = parent_id !== undefined ? parent_id : null;
-    this.member = member || 'Casal';
+    this.member = Transaction.normalizeMember(member);
     this.created_by_user = created_by_user || null;
     this.user_id = user_id || null;
   }
@@ -89,8 +102,8 @@ class Transaction {
     if (this.status !== 'planned' && this.status !== 'confirmed') {
       throw new Error('O status deve ser "planned" (planejado) ou "confirmed" (confirmado).');
     }
-    if (this.member !== 'Paula' && this.member !== 'Alcides' && this.member !== 'Casal') {
-      throw new Error('O responsável deve ser "Paula", "Alcides" ou "Casal".');
+    if (!this.member || typeof this.member !== 'string' || this.member.trim().length < 1 || this.member.trim().length > 40) {
+      throw new Error('O responsável deve ter entre 1 e 40 caracteres.');
     }
     return true;
   }

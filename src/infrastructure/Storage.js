@@ -282,6 +282,74 @@ class Storage {
     // Sequential write mutex to avoid concurrent Supabase writes
     this.writeQueue = Promise.resolve();
     this.lastSaveTime = 0;
+    // Short-lived self-mutation fingerprint map (table:key -> expiresAt) to filter own Realtime echoes
+    // without blindly dropping concurrent MCP/partner events in a fixed time window
+    this._recentSelfMutations = new Map();
+  }
+
+  /**
+   * Records a local write fingerprint so Realtime can skip only our own echo.
+   */
+  markSelfMutation(table, recordKey, ttlMs = 5000) {
+    if (!table || !recordKey) return;
+    const now = Date.now();
+    this._recentSelfMutations.set(`${table}:${recordKey}`, now + ttlMs);
+    if (this._recentSelfMutations.size > 500) {
+      for (const [k, exp] of this._recentSelfMutations.entries()) {
+        if (exp <= now) this._recentSelfMutations.delete(k);
+      }
+    }
+  }
+
+  /**
+   * Checks whether an incoming Supabase Realtime postgres_changes payload matches a recent local write.
+   * For versioned transactions, strictly matches (id, version) so concurrent external MCP writes
+   * creating v+1 within the TTL window are NEVER dropped; consumes matched keys on hit.
+   */
+  isSelfMutation(payload) {
+    if (!payload || !payload.table) return false;
+    const now = Date.now();
+    const table = payload.table;
+    const rec = payload.new && Object.keys(payload.new).length > 0 ? payload.new : payload.old;
+    if (!rec) return false;
+
+    let key = null;
+    if (table === "transactions" && rec.id !== undefined) {
+      key = rec.version !== undefined ? `${table}:${rec.id}:v${rec.version}` : `${table}:${rec.id}`;
+    } else if (table === "settings" && rec.key !== undefined) {
+      key = `${table}:${rec.key}`;
+    } else if (rec.id !== undefined) {
+      key = `${table}:${rec.id}`;
+    }
+
+    if (!key) return false;
+    const exp = this._recentSelfMutations.get(key);
+    if (exp && exp > now) {
+      this._recentSelfMutations.delete(key);
+      return true;
+    }
+    return false;
+  }
+
+  _clearSelfMutations(keys = []) {
+    for (const k of keys) {
+      this._recentSelfMutations.delete(k);
+    }
+  }
+
+  /**
+   * Purges all local financial caches from browser localStorage (prevents cross-user / Demo leaks).
+   */
+  clearLocalFinancialCache() {
+    localStorage.removeItem("lumen_accounts");
+    localStorage.removeItem("lumen_categories");
+    localStorage.removeItem("lumen_transactions");
+    localStorage.removeItem("lumen_batches");
+    localStorage.removeItem("lumen_scenarios");
+    localStorage.removeItem("lumen_scenario_items");
+    localStorage.removeItem("lumen_settings");
+    localStorage.removeItem("lumen_chat_history");
+    localStorage.removeItem("lumen_gemini_key");
   }
 
   /**
@@ -343,11 +411,15 @@ class Storage {
           }
         } else {
           console.warn("Sessão do Supabase expirada. Necessário fazer login novamente.");
+          this.disconnectRealtime();
           this.isUsingSupabase = false;
           this.currentUserEmail = null;
+          // Ensure stale cloud financial cache cannot leak into Guest Demo Mode
+          this.clearLocalFinancialCache();
         }
       } catch (err) {
         console.error("Erro ao restabelecer conexão com o Supabase:", err);
+        this.disconnectRealtime();
         this.isUsingSupabase = false;
         this.currentUserEmail = null;
       }
@@ -438,37 +510,103 @@ class Storage {
     this.currentUserEmail = null;
 
     localStorage.removeItem("lumen_supabase_connected");
-    localStorage.removeItem("lumen_supabase_url");
-    localStorage.removeItem("lumen_supabase_key");
     localStorage.removeItem("lumen_supabase_email");
     localStorage.removeItem("lumen_supabase_remember");
     sessionStorage.removeItem("lumen_active_user");
 
-    // Clear all financial data caches to prevent leaks across sessions
-    localStorage.removeItem("lumen_accounts");
-    localStorage.removeItem("lumen_categories");
-    localStorage.removeItem("lumen_transactions");
-    localStorage.removeItem("lumen_batches");
-    localStorage.removeItem("lumen_scenarios");
-    localStorage.removeItem("lumen_scenario_items");
-    localStorage.removeItem("lumen_settings");
-    localStorage.removeItem("lumen_chat_history");
-    localStorage.removeItem("lumen_gemini_key");
+    // Clear all financial data caches to prevent leaks across sessions (keep URL/anon key so user can log back in)
+    this.clearLocalFinancialCache();
   }
 
-  async signUpUser(email, password) {
-    if (!this.supabase) {
-      throw new Error("Supabase não está conectado.");
+  /**
+   * Fetches the authenticated user's authoritative role from Postgres public.get_my_role().
+   */
+  async fetchMyRole() {
+    if (!this.supabase || !this.isUsingSupabase) {
+      return "viewer";
     }
-    const { data, error } = await this.supabase.auth.signUp({
-      email,
-      password,
-      options: { emailRedirectTo: null }
+    try {
+      const { data, error } = await this.supabase.rpc("get_my_role");
+      if (error) {
+        console.warn("Falha ao consultar get_my_role():", error.message);
+        return null;
+      }
+      const normalized = String(data || "").trim().toLowerCase();
+      if (normalized === "admin" || normalized === "editor" || normalized === "viewer") {
+        return normalized;
+      }
+      return "viewer";
+    } catch (err) {
+      console.warn("Exceção ao consultar get_my_role():", err);
+      return null;
+    }
+  }
+
+  /**
+   * Sends a Supabase password recovery email without requiring an active session.
+   */
+  async sendPasswordReset(url, anonKey, email) {
+    if (!window.supabase) {
+      throw new Error("A biblioteca do Supabase não foi carregada.");
+    }
+    let cleanUrl = (url || "").trim().replace(/\/$/, "");
+    if (cleanUrl.endsWith("/rest/v1")) {
+      cleanUrl = cleanUrl.slice(0, -8).replace(/\/$/, "");
+    }
+    if (!cleanUrl || !anonKey) {
+      throw new Error("Configure a URL e a Anon Key do servidor Supabase antes de solicitar recuperação.");
+    }
+    const client = window.supabase.createClient(cleanUrl, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false }
     });
+    const { error } = await client.auth.resetPasswordForEmail(email.trim().toLowerCase());
     if (error) {
       throw new Error(error.message);
     }
-    return data;
+  }
+
+  /**
+   * Creates a new Supabase Auth user via the admin-create-user Edge Function
+   * without hijacking the currently signed-in admin's browser session.
+   */
+  async signUpUser(email, password, role = "viewer") {
+    if (!this.supabase || !this.isUsingSupabase) {
+      throw new Error("Supabase não está conectado.");
+    }
+    const { data: { session }, error: sessErr } = await this.supabase.auth.getSession();
+    if (sessErr || !session || !session.access_token) {
+      throw new Error("Sessão Supabase expirada. Faça login novamente.");
+    }
+
+    const baseUrl = (this._clientUrl || localStorage.getItem("lumen_supabase_url") || "").replace(/\/$/, "");
+    const anonKey = this._clientKey || localStorage.getItem("lumen_supabase_key") || "";
+    if (!baseUrl || !anonKey) {
+      throw new Error("Configuração do Supabase indisponível.");
+    }
+
+    const res = await fetch(`${baseUrl}/functions/v1/admin-create-user`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${session.access_token}`,
+        "apikey": anonKey
+      },
+      body: JSON.stringify({
+        email: email.trim().toLowerCase(),
+        password,
+        role
+      })
+    });
+
+    let payload = {};
+    try {
+      payload = await res.json();
+    } catch (_) { /* ignore non-JSON */ }
+
+    if (!res.ok) {
+      throw new Error(payload.error || `Falha ao criar usuário (HTTP ${res.status}).`);
+    }
+    return payload;
   }
 
   async getUsersList() {
@@ -497,25 +635,41 @@ class Storage {
   }
 
   /**
-   * Clears financial tables in remote storage FIRST, then clears local cache only upon success.
+   * Clears financial tables in remote storage FIRST, preserving settings.user_roles (RBAC)
+   * and optionally revoking active MCP tokens only if explicitly requested.
    */
-  async clearDatabase() {
+  async clearDatabase({ revokeMcpTokens = false } = {}) {
     if (this.isUsingSupabase && this.supabase) {
       try {
-        console.log("Limpando banco de dados financeiro no Supabase Cloud...");
+        console.log("Limpando banco de dados financeiro no Supabase Cloud (preservando perfis de acesso)...");
         this.lastSaveTime = Date.now();
-        // Delete child/dependent tables first
-        const tablesById = ["transactions", "batches", "scenario_items", "scenarios", "accounts", "categories"];
+        // Delete child/dependent tables first; delete scenarios before scenario_items so ON DELETE CASCADE
+        // can cleanly clear frozen materialized scenario_items while blocking direct deletions.
+        const tablesById = ["transactions", "batches", "scenarios", "scenario_items", "accounts", "categories"];
         for (const tbl of tablesById) {
           const { error } = await this.supabase.from(tbl).delete().neq("id", "_non_existent_");
           if (error && error.code !== '42P01') throw error;
         }
-        const { error: errSet } = await this.supabase.from("settings").delete().neq("key", "_non_existent_");
+        // Preserve settings.user_roles so RBAC is never wiped during a financial reset
+        const { error: errSet } = await this.supabase
+          .from("settings")
+          .delete()
+          .neq("key", "user_roles");
         if (errSet && errSet.code !== '42P01') throw errSet;
+
+        if (revokeMcpTokens) {
+          const { error: errMcp } = await this.supabase
+            .from("mcp_tokens")
+            .update({ revoked_at: new Date().toISOString() })
+            .is("revoked_at", null);
+          if (errMcp && errMcp.code !== '42P01') throw errMcp;
+        }
       } catch (e) {
         console.error("Falha ao limpar banco de dados no Supabase:", e);
         throw new Error("Falha ao redefinir banco na nuvem: " + e.message);
       }
+      this.clearLocalFinancialCache();
+      return;
     }
 
     const emptyPayload = {
@@ -525,7 +679,7 @@ class Storage {
       batches: [],
       scenarios: [],
       scenario_items: [],
-      settings: { couple_names: "Paula & Alcides" }
+      settings: { user_roles: {} }
     };
 
     if (this.isUsingFileSystem && this.directoryHandle) {
@@ -667,14 +821,17 @@ class Storage {
           this.fetchAllRows("settings", ["key"])
         ]);
 
-        let settingsObj = { couple_names: "Paula & Alcides" };
+        let settingsObj = { user_roles: {} };
         if (settings && settings.length > 0) {
           settings.forEach(s => {
-            settingsObj[s.key] = s.value;
+            if (s.key !== "admin_master_password") {
+              settingsObj[s.key] = s.value;
+            }
           });
         }
 
-        const data = {
+        // Never dump private Supabase cloud data into un-namespaced global localStorage
+        return {
           accounts,
           categories,
           transactions,
@@ -683,14 +840,6 @@ class Storage {
           scenario_items: scenarioItems,
           settings: settingsObj
         };
-
-        // Only overwrite local cache if cloud actually has data or local cache is empty
-        // (prevents wiping local offline data before a fresh-DB login migration prompt)
-        const hasCloudData = accounts.length > 0 || transactions.length > 0 || categories.length > 0;
-        if (hasCloudData) {
-          this.saveToLocalStorage(data);
-        }
-        return data;
       } catch (e) {
         console.error("Falha ao carregar do Supabase Cloud:", e);
         throw new Error("Erro ao carregar do Supabase: " + e.message);
@@ -773,19 +922,19 @@ class Storage {
             if (syncSettings && settings) {
               const restrictedKeys = new Set(["admin_master_password", "user_roles"]);
               const settingsRows = Object.entries(settings)
-                .filter(([key, val]) => val !== undefined && (isAdmin || !restrictedKeys.has(key)))
+                .filter(([key, val]) => val !== undefined && key !== "admin_master_password" && (isAdmin || !restrictedKeys.has(key)))
                 .map(([key, val]) => ({
                   key,
                   value: val,
                   user_id: user.id
                 }));
               if (settingsRows.length > 0) {
+                settingsRows.forEach(r => this.markSelfMutation("settings", r.key));
                 await this.upsertInChunks("settings", settingsRows);
               }
             }
 
             this.lastSaveTime = Date.now();
-            this.saveToLocalStorage(data);
             resolve();
             return;
           }
@@ -811,19 +960,190 @@ class Storage {
   }
 
   /**
+   * Narrow row-level upsert for Supabase Cloud mode (avoids full-table re-upserts).
+   */
+  async upsertRows(table, rows, ignoreMissing = false) {
+    if (!this.isUsingSupabase || !this.supabase || !rows || rows.length === 0) return;
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        try {
+          const { data: { user } } = await this.supabase.auth.getUser();
+          if (!user) throw new Error("Usuário não autenticado no Supabase.");
+
+          const prepared = rows.map(r => {
+            const copy = { ...r, user_id: r.user_id || user.id };
+            if (copy.id !== undefined) this.markSelfMutation(table, copy.id);
+            else if (copy.key !== undefined) this.markSelfMutation(table, copy.key);
+            return copy;
+          });
+
+          this.lastSaveTime = Date.now();
+          await this.upsertInChunks(table, prepared, 500, ignoreMissing);
+          this.lastSaveTime = Date.now();
+          resolve();
+        } catch (e) {
+          reject(new Error(`Falha ao gravar em ${table}: ${e.message}`));
+        }
+      });
+    });
+  }
+
+  /**
+   * Narrow settings key upsert (never writes legacy admin_master_password).
+   */
+  async saveSettingsKeys(settingsObj, keys, isAdmin = false) {
+    if (!this.isUsingSupabase || !this.supabase || !settingsObj || !keys || keys.length === 0) return;
+    const restrictedKeys = new Set(["admin_master_password", "user_roles"]);
+    const rows = keys
+      .filter(k => k !== "admin_master_password" && settingsObj[k] !== undefined && (isAdmin || !restrictedKeys.has(k)))
+      .map(k => ({ key: k, value: settingsObj[k] }));
+    if (rows.length === 0) return;
+    await this.upsertRows("settings", rows);
+  }
+
+  /**
+   * ACID append-only transaction batch commit via Postgres RPC web_commit_transaction_batch.
+   * Uses FOR UPDATE row locks + optimistic expected_version checking (prevents Web x MCP races).
+   */
+  async commitTransactionBatch(updates = [], creations = []) {
+    if (!this.isUsingSupabase || !this.supabase) return { updated: [], created: [] };
+    if (updates.length === 0 && creations.length === 0) return { updated: [], created: [] };
+
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        const registeredKeys = [];
+        try {
+          updates.forEach(u => {
+            const kOld = `${u.id}:v${u.expected_version}`;
+            const kNew = `${u.id}:v${Number(u.expected_version) + 1}`;
+            this.markSelfMutation("transactions", kOld);
+            this.markSelfMutation("transactions", kNew);
+            registeredKeys.push(`transactions:${kOld}`, `transactions:${kNew}`);
+          });
+          creations.forEach(c => {
+            const kNew = `${c.id}:v1`;
+            this.markSelfMutation("transactions", kNew);
+            registeredKeys.push(`transactions:${kNew}`);
+          });
+
+          this.lastSaveTime = Date.now();
+          const { data, error } = await this.supabase.rpc("web_commit_transaction_batch", {
+            p_updates: updates,
+            p_creations: creations
+          });
+          if (error) {
+            const msg = error.message || "Erro ao gravar movimentações.";
+            const err = new Error(msg.startsWith("CONFLICT:") ? msg.replace(/^CONFLICT:\s*/, "") : msg);
+            if (msg.startsWith("CONFLICT:")) err.isConflict = true;
+            throw err;
+          }
+          this.lastSaveTime = Date.now();
+          resolve(data || { updated: [], created: [] });
+        } catch (e) {
+          this._clearSelfMutations(registeredKeys);
+          reject(e);
+        }
+      });
+    });
+  }
+
+  /**
+   * ACID scenario item promotion via Postgres RPC web_promote_scenario_items.
+   */
+  async promoteScenarioItemsRpc(scenarioId, items) {
+    if (!this.isUsingSupabase || !this.supabase) return { promoted: [] };
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        const registeredKeys = [];
+        try {
+          (items || []).forEach(it => {
+            this.markSelfMutation("scenario_items", it.item_id);
+            const kTx = `${it.tx_id}:v1`;
+            this.markSelfMutation("transactions", kTx);
+            registeredKeys.push(`scenario_items:${it.item_id}`, `transactions:${kTx}`);
+          });
+
+          this.lastSaveTime = Date.now();
+          const { data, error } = await this.supabase.rpc("web_promote_scenario_items", {
+            p_scenario_id: scenarioId,
+            p_items: items
+          });
+          if (error) {
+            const msg = error.message || "Erro ao promover itens do cenário.";
+            const err = new Error(msg.startsWith("CONFLICT:") ? msg.replace(/^CONFLICT:\s*/, "") : msg);
+            if (msg.startsWith("CONFLICT:")) err.isConflict = true;
+            throw err;
+          }
+          this.lastSaveTime = Date.now();
+          resolve(data || { promoted: [] });
+        } catch (e) {
+          this._clearSelfMutations(registeredKeys);
+          reject(e);
+        }
+      });
+    });
+  }
+
+  /**
+   * Conditionally updates a draft scenario_item (blocks overwriting an MCP-materialized item).
+   */
+  async updateDraftScenarioItem(item) {
+    if (!this.isUsingSupabase || !this.supabase) return;
+    return new Promise((resolve, reject) => {
+      this.writeQueue = this.writeQueue.then(async () => {
+        const regKey = `scenario_items:${item.id}`;
+        try {
+          this.markSelfMutation("scenario_items", item.id);
+          this.lastSaveTime = Date.now();
+          const { data, error } = await this.supabase
+            .from("scenario_items")
+            .update({
+              type: item.type,
+              amount: item.amount,
+              description: item.description,
+              date: item.date,
+              category_id: item.category_id,
+              account_id: item.account_id,
+              member: item.member,
+              updated_at: item.updated_at
+            })
+            .eq("id", item.id)
+            .eq("status", "draft")
+            .select("id");
+
+          if (error) throw error;
+          if (!data || data.length === 0) {
+            const err = new Error("Este item já foi promovido ao fluxo real ou removido em outro acesso. Recarregando dados.");
+            err.isConflict = true;
+            throw err;
+          }
+          this.lastSaveTime = Date.now();
+          resolve(data[0]);
+        } catch (e) {
+          this._clearSelfMutations([regKey]);
+          reject(e);
+        }
+      });
+    });
+  }
+
+  /**
    * Explicitly deletes a scenario row from Supabase (cascades scenario_items via FK).
    */
   async deleteScenario(scenarioId) {
     if (!this.isUsingSupabase || !this.supabase) return;
     return new Promise((resolve, reject) => {
       this.writeQueue = this.writeQueue.then(async () => {
+        const regKey = `scenarios:${scenarioId}`;
         try {
+          this.markSelfMutation("scenarios", scenarioId);
           this.lastSaveTime = Date.now();
           const { error } = await this.supabase.from("scenarios").delete().eq("id", scenarioId);
           if (error && error.code !== '42P01') throw error;
           this.lastSaveTime = Date.now();
           resolve();
         } catch (e) {
+          this._clearSelfMutations([regKey]);
           reject(new Error("Falha ao excluir cenário no Supabase: " + e.message));
         }
       });
@@ -831,20 +1151,33 @@ class Storage {
   }
 
   /**
-   * Explicitly deletes a scenario_item row from Supabase.
+   * Explicitly deletes a draft scenario_item row from Supabase (fails cleanly if already materialized).
    */
   async deleteScenarioItem(itemId) {
     if (!this.isUsingSupabase || !this.supabase) return;
     return new Promise((resolve, reject) => {
       this.writeQueue = this.writeQueue.then(async () => {
+        const regKey = `scenario_items:${itemId}`;
         try {
+          this.markSelfMutation("scenario_items", itemId);
           this.lastSaveTime = Date.now();
-          const { error } = await this.supabase.from("scenario_items").delete().eq("id", itemId);
+          const { data, error } = await this.supabase
+            .from("scenario_items")
+            .delete()
+            .eq("id", itemId)
+            .eq("status", "draft")
+            .select("id");
           if (error && error.code !== '42P01') throw error;
+          if (!data || data.length === 0) {
+            const err = new Error("Item não foi removido pois já foi promovido ao fluxo real ou não existe mais.");
+            err.isConflict = true;
+            throw err;
+          }
           this.lastSaveTime = Date.now();
           resolve();
         } catch (e) {
-          reject(new Error("Falha ao excluir item de cenário no Supabase: " + e.message));
+          this._clearSelfMutations([regKey]);
+          reject(e);
         }
       });
     });
@@ -928,14 +1261,15 @@ class Storage {
   }
 
   populateDemoSeedData() {
+    this.clearLocalFinancialCache();
     this.saveToLocalStorage({
-      accounts: DEFAULT_ACCOUNTS,
-      categories: DEFAULT_CATEGORIES,
-      transactions: DEFAULT_TRANSACTIONS,
+      accounts: JSON.parse(JSON.stringify(DEFAULT_ACCOUNTS)),
+      categories: JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)),
+      transactions: JSON.parse(JSON.stringify(DEFAULT_TRANSACTIONS)),
       batches: [],
       scenarios: [],
       scenario_items: [],
-      settings: { couple_names: "Paula & Alcides" }
+      settings: { user_roles: {} }
     });
   }
 

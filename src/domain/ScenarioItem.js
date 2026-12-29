@@ -4,6 +4,19 @@
  * Domain entity representing an isolated item inside a simulation Scenario.
  */
 class ScenarioItem {
+  static normalizeMember(member) {
+    const clean = String(member || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return 'Casal';
+    const norm = clean
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (norm === 'paula') return 'Paula';
+    if (norm === 'alcides') return 'Alcides';
+    if (norm === 'casal' || norm === 'compartilhado') return 'Casal';
+    return clean;
+  }
+
   static isValidCalendarDate(dateStr) {
     if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
       return false;
@@ -48,7 +61,7 @@ class ScenarioItem {
     this.date = typeof date === 'string' ? date.trim() : '';
     this.category_id = category_id || null;
     this.account_id = account_id || null;
-    this.member = member || 'Casal';
+    this.member = ScenarioItem.normalizeMember(member);
     this.status = status;
     this.materialized_transaction_id = materialized_transaction_id || null;
 
@@ -85,8 +98,8 @@ class ScenarioItem {
     if (this.status !== 'draft' && this.status !== 'materialized') {
       throw new Error('O status do item deve ser "draft" ou "materialized".');
     }
-    if (this.member !== 'Paula' && this.member !== 'Alcides' && this.member !== 'Casal') {
-      throw new Error('O responsável deve ser "Paula", "Alcides" ou "Casal".');
+    if (!this.member || typeof this.member !== 'string' || this.member.trim().length < 1 || this.member.trim().length > 40) {
+      throw new Error('O responsável deve ter entre 1 e 40 caracteres.');
     }
     if (this.status === 'materialized') {
       if (!this.materialized_transaction_id) {
